@@ -47,6 +47,8 @@ pub struct Ctx {
     /// Who corrected the pasted text (`groq`, `cerebras`), or
     /// `failed`; `None` when correction is off.
     pub corrected_by: std::cell::RefCell<Option<String>>,
+    /// When this dictation's correction failed: the run of failures it is part of.
+    pub correct_failures: std::cell::RefCell<Option<crate::correct::FailureStreak>>,
     /// What follows a dictation (`target`); `stop --sentence` sets
     /// `Sentence`.
     pub join: std::cell::Cell<Join>,
@@ -78,6 +80,7 @@ impl Ctx {
             timing_active: std::cell::Cell::new(false),
             tail: std::cell::Cell::new(None),
             corrected_by: std::cell::RefCell::new(None),
+            correct_failures: std::cell::RefCell::new(None),
             join: std::cell::Cell::new(Join::Paragraph),
         })
     }
@@ -841,6 +844,18 @@ fn mic_row(samples: &[i16]) -> String {
     }
 }
 
+/// The card note for a failed correction: the reason, and how long it has
+/// been failing once it is more than this one dictation.
+fn failure_note(streak: &crate::correct::FailureStreak) -> String {
+    let error: String = streak.error.chars().take(140).collect();
+    if streak.count < 2 {
+        return format!("correction failed: {error}");
+    }
+    let mins = (now_unix() - streak.since) / 60.0;
+    let since = if mins < 90.0 { format!("{mins:.0} min") } else { format!("{:.1} h", mins / 60.0) };
+    format!("correction failed {} times in a row ({since}): {error}", streak.count)
+}
+
 fn notify_done(ctx: &Ctx, label: &str, raw: &str, text: &str, entry: Option<&Path>, audio_secs: f64) {
     let marks = release_marks(ctx);
     let at = |e: &str| marks.iter().find(|(n, _)| n == e).map(|(_, t)| *t);
@@ -870,7 +885,12 @@ fn notify_done(ctx: &Ctx, label: &str, raw: &str, text: &str, entry: Option<&Pat
         parts.push(format!("correction\t{:.2}\ts", ms / 1000.0));
     }
     if let Some(via) = ctx.corrected_by.borrow().as_deref() {
-        parts.push(format!("corrected by\t{via}\t"));
+        // A failure is red, with the reason as a note: the whisper text was pasted uncorrected.
+        let colour = if via == "failed" { "\tbad" } else { "" };
+        parts.push(format!("corrected by\t{via}\t{colour}"));
+    }
+    if let Some(streak) = ctx.correct_failures.borrow().as_ref() {
+        parts.push(failure_note(streak));
     }
     // Every paid request since recording began, pause passes included.
     let cost =
@@ -1063,6 +1083,11 @@ fn transcribe_to_text(ctx: &Ctx, wav: &Path, entry: Option<&Path>, mode: &str, e
             Ok(c) => c.via.clone(),
             Err(_) => "failed".into(),
         });
+        // Only real dictations (`replay` passes no entry) count towards the streak.
+        if entry.is_some() {
+            let err = corrected.as_ref().err().map(|e| format!("{e:#}"));
+            *ctx.correct_failures.borrow_mut() = crate::correct::record_outcome(&ctx.state_dir(), err.as_deref());
+        }
         match corrected {
             Ok(crate::correct::Corrected { text: fixed, .. }) => {
                 if fixed != text {
@@ -1825,6 +1850,22 @@ pub fn cmd_doctor(ctx: &Ctx) -> i32 {
             println!("        (disable repeat for this key in your input configuration)");
         }
         Some(false) => show(Level::Ok, "autorepeat off for keycode 197".into()),
+    }
+    // Correction is optional (a failure pastes the whisper text), so its
+    // problems are warnings: they went unnoticed for a day on 2026-11-04.
+    if ctx.c("DICTATE_CORRECT", "0") == "1" {
+        match crate::correct::Corrector::from_config(&ctx.cfg, &ctx.terms()) {
+            Ok(c) => {
+                for (ok, msg) in c.health() {
+                    show(if ok { Level::Ok } else { Level::Warn }, format!("correct {msg}"));
+                }
+            }
+            Err(e) => show(Level::Warn, format!("correct {e:#}")),
+        }
+        match crate::correct::failure_streak(&ctx.state_dir()) {
+            None => show(Level::Ok, "correct last dictation was corrected".into()),
+            Some(s) => show(Level::Warn, format!("correct last {} dictation(s) pasted uncorrected: {}", s.count, s.error)),
+        }
     }
     rc
 }

@@ -267,19 +267,50 @@ impl Corrector {
             .timeout(self.timeout)
             .set("Authorization", &format!("Bearer {}", ep.key))
             .send_json(body)
-            .map_err(|e| match e {
-                // The body says why (bad model, quota); the URL and key do not belong in logs.
-                ureq::Error::Status(code, r) => {
-                    if code == 429 {
-                        let secs = r.header("retry-after").and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(600.0);
-                        self.skip(&ep.api, secs.clamp(1.0, 86400.0));
-                    }
-                    anyhow::anyhow!("HTTP {code}: {}",
-                        r.into_string().unwrap_or_default().chars().take(200).collect::<String>())
+            .map_err(|e| {
+                if let ureq::Error::Status(429, r) = &e {
+                    let secs = r.header("retry-after").and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(600.0);
+                    self.skip(&ep.api, secs.clamp(1.0, 86400.0));
                 }
-                ureq::Error::Transport(t) => anyhow::anyhow!("{}", t.kind()),
+                describe(e, self.timeout)
             })?
             .into_json()?)
+    }
+
+    /// For `dictate doctor`: per endpoint, whether its key works and (on
+    /// OpenRouter) the balance, from endpoints that cost no tokens. `false`
+    /// marks a problem: a refused key, no answer, or under $1 left.
+    pub fn health(&self) -> Vec<(bool, String)> {
+        let timeout = Duration::from_secs(5);
+        let skipped = self.skip_entries();
+        self.endpoints.iter().map(|ep| {
+            let get = |path: &str| -> Result<serde_json::Value> {
+                let url = ep.url.replace("/chat/completions", path);
+                Ok(ureq::get(&url).timeout(timeout).set("Authorization", &format!("Bearer {}", ep.key))
+                    .call().map_err(|e| describe(e, timeout))?.into_json()?)
+            };
+            let (ok, mut msg) = if ep.url.contains("openrouter.ai") {
+                match get("/credits") {
+                    Ok(v) => {
+                        let num = |k: &str| v.pointer(&format!("/data/{k}")).and_then(|n| n.as_f64()).unwrap_or(0.0);
+                        let left = num("total_credits") - num("total_usage");
+                        let low = if left < 1.0 { ", top up at https://openrouter.ai/settings/credits" } else { "" };
+                        (left >= 1.0, format!("{} balance ${left:.2}{low}", ep.api))
+                    }
+                    Err(e) => (false, format!("{}: {e:#}", ep.api)),
+                }
+            } else {
+                match get("/models") {
+                    Ok(_) => (true, format!("{} key accepted ({})", ep.api, ep.model)),
+                    Err(e) => (false, format!("{}: {e:#}", ep.api)),
+                }
+            };
+            let now = now();
+            if let Some((_, until)) = skipped.iter().find(|(a, until)| a == &ep.api && *until > now) {
+                msg += &format!(", rate-limited for {:.0} s more", until - now);
+            }
+            (ok, msg)
+        }).collect()
     }
 
     fn skip_entries(&self) -> Vec<(String, f64)> {
@@ -321,6 +352,68 @@ impl Corrector {
         }
         Ok(out)
     }
+}
+
+/// A failed request as one log-safe line: the body says why (bad model,
+/// quota), the URL and key do not belong in logs.
+fn describe(e: ureq::Error, timeout: Duration) -> anyhow::Error {
+    match e {
+        ureq::Error::Status(code, r) => {
+            // OpenAI-style errors carry a readable message; show that, not the JSON.
+            let body = r.into_string().unwrap_or_default();
+            let msg = serde_json::from_str::<serde_json::Value>(&body).ok()
+                .and_then(|v| v.pointer("/error/message")?.as_str().map(str::to_string))
+                .unwrap_or(body);
+            anyhow::anyhow!("HTTP {code}: {}", msg.chars().take(200).collect::<String>())
+        }
+        // ureq calls a timeout "Network Error"; say what happened.
+        ureq::Error::Transport(t) => {
+            let io = std::error::Error::source(&t).and_then(|s| s.downcast_ref::<std::io::Error>());
+            match io.map(|e| e.kind()) {
+                Some(std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) =>
+                    anyhow::anyhow!("timed out after {:.1} s", timeout.as_secs_f64()),
+                _ => anyhow::anyhow!("{}", t.kind()),
+            }
+        }
+    }
+}
+
+/// Final corrections that failed in a row (`correct-failures.txt` in the
+/// state dir: `<count> <first failure unix secs>`, then the last error), so
+/// a broken endpoint shows on the card and in `dictate doctor` instead of
+/// only in the log. Pause passes do not count: a failed one is retried at stop.
+#[derive(Debug, PartialEq)]
+pub struct FailureStreak {
+    pub count: u32,
+    pub since: f64,
+    pub error: String,
+}
+
+const STREAK_FILE: &str = "correct-failures.txt";
+
+pub fn failure_streak(state_dir: &std::path::Path) -> Option<FailureStreak> {
+    let text = std::fs::read_to_string(state_dir.join(STREAK_FILE)).ok()?;
+    let (head, error) = text.split_once('\n').unwrap_or((&text, ""));
+    let (count, since) = head.split_once(' ')?;
+    Some(FailureStreak { count: count.parse().ok()?, since: since.trim().parse().ok()?, error: error.trim().to_string() })
+}
+
+/// Records one final correction: `None` (it answered) ends the streak,
+/// an error extends it. Returns the streak now running.
+pub fn record_outcome(state_dir: &std::path::Path, error: Option<&str>) -> Option<FailureStreak> {
+    let path = state_dir.join(STREAK_FILE);
+    let Some(error) = error else {
+        let _ = std::fs::remove_file(&path);
+        return None;
+    };
+    let prev = failure_streak(state_dir);
+    let streak = FailureStreak {
+        count: prev.as_ref().map_or(0, |p| p.count) + 1,
+        since: prev.map_or_else(now, |p| p.since),
+        error: error.replace('\n', " "),
+    };
+    let _ = std::fs::write(&path, format!("{} {:.0}\n{}\n", streak.count, streak.since, streak.error));
+    Some(streak)
 }
 
 /// The prompt suffix for a `heard -> meant` list; empty when there is none.
@@ -504,6 +597,53 @@ mod tests {
         let req = rx.recv().unwrap();
         let body: serde_json::Value = serde_json::from_str(&req[req.find("\r\n\r\n").unwrap() + 4..]).unwrap();
         assert_eq!(body["max_tokens"], MAX_TOKENS);
+    }
+
+    #[test]
+    fn failure_streak_counts_until_a_success() {
+        let dir = std::env::temp_dir().join(format!("dictate-streak-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(failure_streak(&dir), None);
+        let first = record_outcome(&dir, Some("openrouter: HTTP 402: more credits")).unwrap();
+        let second = record_outcome(&dir, Some("openrouter: timed out\nafter 2.0 s")).unwrap();
+        assert_eq!((first.count, second.count), (1, 2));
+        assert_eq!(second.since, first.since.round());
+        assert_eq!(failure_streak(&dir).unwrap().error, "openrouter: timed out after 2.0 s");
+        assert_eq!(record_outcome(&dir, None), None);
+        assert_eq!(failure_streak(&dir), None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn http_error_shows_the_api_message() {
+        use std::io::Write;
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut conn, _) = server.accept().unwrap();
+            read_request(&mut conn);
+            let body = r#"{"error":{"message":"This request requires more credits","code":402}}"#;
+            let _ = write!(conn, "HTTP/1.1 402 Payment Required\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        });
+        let c = Corrector { endpoints: vec![Endpoint { api: "openrouter".into(), url, model: "m".into(), key: "k".into(), extra: serde_json::json!({}) }],
+            timeout: Duration::from_secs(5), system: system_prompt(false), terms: String::new(), meter: None, skip_file: None };
+        let err = format!("{:#}", c.correct("one two").unwrap_err());
+        assert_eq!(err, "openrouter: HTTP 402: This request requires more credits");
+    }
+
+    #[test]
+    fn timeout_is_named() {
+        // Accepts and never answers.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", server.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (_conn, _) = server.accept().unwrap();
+            std::thread::sleep(Duration::from_secs(3));
+        });
+        let c = Corrector { endpoints: vec![Endpoint { api: "openrouter".into(), url, model: "m".into(), key: "k".into(), extra: serde_json::json!({}) }],
+            timeout: Duration::from_millis(300), system: system_prompt(false), terms: String::new(), meter: None, skip_file: None };
+        let err = format!("{:#}", c.correct("one two").unwrap_err());
+        assert_eq!(err, "openrouter: timed out after 0.3 s");
     }
 
     #[test]
