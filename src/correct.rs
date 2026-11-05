@@ -32,6 +32,12 @@ use crate::config::Config;
 pub const DEFAULT_URL: &str = "https://api.groq.com/openai/v1/chat/completions";
 pub const DEFAULT_MODEL: &str = "qwen/qwen3.8-27b";
 pub const MAX_CHANGE: f64 = 0.3;
+/// Output cap for a correction (the largest fixes list seen was 129 tokens).
+/// Without one OpenRouter reserves the model's whole 128k output against the
+/// balance, and when that is low it skips every provider that costs more
+/// (Cerebras, ModelRun) for the cheapest slow one: corrections went from
+/// ~0.3 s to 1-9 s and ran into the timeout (2026-11-05).
+pub const MAX_TOKENS: u64 = 1024;
 pub const FALLBACK_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 pub const FALLBACK_PROVIDERS: &str = "modelrun,deepinfra,cerebras";
 
@@ -204,7 +210,8 @@ impl Corrector {
             if i + 1 < self.endpoints.len() && skipped.contains(&ep.api) {
                 continue;
             }
-            match self.chat(ep, &system, &user) {
+            // The whole text comes back: room for all of it, twice over.
+            match self.chat(ep, &system, &user, (MAX_TOKENS as usize).max(text.len() / 2) as u64) {
                 Ok(resp) => {
                     let out = resp.pointer("/choices/0/message/content").and_then(|c| c.as_str())
                         .context("no content in response")?;
@@ -219,12 +226,12 @@ impl Corrector {
     }
 
     fn ask(&self, ep: &Endpoint, text: &str) -> Result<serde_json::Value> {
-        self.chat(ep, &format!("{}{}", self.system, self.terms), &format!("<transcript>\n{text}\n</transcript>"))
+        self.chat(ep, &format!("{}{}", self.system, self.terms), &format!("<transcript>\n{text}\n</transcript>"), MAX_TOKENS)
     }
 
-    fn chat(&self, ep: &Endpoint, system: &str, user: &str) -> Result<serde_json::Value> {
+    fn chat(&self, ep: &Endpoint, system: &str, user: &str, max_tokens: u64) -> Result<serde_json::Value> {
         let mut body = serde_json::json!({
-            "model": ep.model, "temperature": 0,
+            "model": ep.model, "temperature": 0, "max_tokens": max_tokens,
             "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": system},
@@ -475,6 +482,28 @@ mod tests {
         let c = Corrector { endpoints: vec![ep("down", "http://127.0.0.1:1/x"), ep("up", &url)],
             timeout: Duration::from_secs(5), system: system_prompt(false), terms: String::new(), meter: None, skip_file: None };
         assert_eq!(c.correct("please try deep sea on the bench later today").unwrap(), "please try DeepSeek on the bench later today");
+    }
+
+    /// OpenRouter routes by the worst-case cost of `max_tokens`; the request
+    /// must cap it.
+    #[test]
+    fn request_caps_output_tokens() {
+        use std::io::Write;
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", server.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut conn, _) = server.accept().unwrap();
+            tx.send(read_request(&mut conn)).unwrap();
+            let body = r#"{"choices":[{"message":{"content":"{\"fixes\":[]}"}}]}"#;
+            let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+        });
+        let c = Corrector { endpoints: vec![Endpoint { api: "openrouter".into(), url, model: "m".into(), key: "k".into(), extra: serde_json::json!({}) }],
+            timeout: Duration::from_secs(5), system: system_prompt(false), terms: String::new(), meter: None, skip_file: None };
+        c.correct("one two three").unwrap();
+        let req = rx.recv().unwrap();
+        let body: serde_json::Value = serde_json::from_str(&req[req.find("\r\n\r\n").unwrap() + 4..]).unwrap();
+        assert_eq!(body["max_tokens"], MAX_TOKENS);
     }
 
     #[test]
