@@ -255,9 +255,17 @@ The correction also formats code for agent chats: file names, paths,
 commands, flags, environment variables and identifiers get backticks
 ("claude dot md" -> `CLAUDE.md`, "dash dash release" -> `--release`);
 names like Rust or Locika stay plain. `DICTATE_CORRECT_FORMAT=0` turns it off.
+Local deterministic formatting (`DICTATE_LOCAL_FORMAT`, default `1`) wraps
+unambiguous code filenames, paths, and `--flags` in backticks locally, and
+`final-fixes.txt` next to `keys.env` applies deterministic `heard -> meant`
+replacements before cloud correction. Setting `DICTATE_CORRECT_MIN_WORDS`
+(default `0`, e.g. `6`) skips cloud LLM correction on short plain utterances
+that contain no trigger word from `mishearings.txt`.
 Recent-context correction (`DICTATE_CORRECT_CONTEXT`, default `1`) passes recent
 deliveries from the same pane or window to the correction model to disambiguate
-names and terms.
+names and terms. While holding a talk key, `dictate retarget` (hotkey action
+`retarget`, default `f14=retarget` in `DICTATE_HOTKEYS_TALKING`) re-locks the
+paste target to the currently focused window/pane and updates the overlay badge.
 
 For project-specific vocabulary, drop a `.dictate-terms` file in a repository
 root (comma- or newline-separated terms; blank lines and `#` comments are

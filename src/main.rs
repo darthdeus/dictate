@@ -36,6 +36,8 @@ enum Command {
     },
     /// Discard the recording in progress (the key release's stop then does nothing)
     Cancel,
+    /// Re-lock the active dictation's paste target to the currently focused window/pane
+    Retarget,
     /// Visual-only overlay walkthrough (no mic/transcribe)
     Demo,
     /// Summarize preview or release-to-paste performance
@@ -234,6 +236,9 @@ fn main() -> anyhow::Result<()> {
         }
         Command::Cancel => {
             pipeline::cmd_cancel(&ctx()?)?;
+        }
+        Command::Retarget => {
+            pipeline::cmd_retarget(&ctx()?)?;
         }
         Command::Toggle => {
             pipeline::cmd_toggle(&ctx()?)?;

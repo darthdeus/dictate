@@ -189,6 +189,12 @@ impl Ctx {
     pub fn state_dir(&self) -> PathBuf {
         self.log.parent().map(Path::to_path_buf).unwrap_or_default()
     }
+    pub(crate) fn stream_model(&self) -> String {
+        self.cfg.get("DICTATE_STREAM_MODEL").map(str::to_string).unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            format!("{home}/.local/share/transcribe/nemotron-speech-streaming-en-0.6b-Q8_0.gguf")
+        })
+    }
     pub(crate) fn final_model(&self) -> String {
         self.cfg.get("DICTATE_FINAL_MODEL").map(str::to_string).unwrap_or_else(|| {
             let home = std::env::var("HOME").unwrap_or_default();
@@ -671,6 +677,28 @@ pub fn cmd_cancel(ctx: &Ctx) -> Result<()> {
         std::fs::write(cancelled_path(&ctx.paths), "")?;
         notify(ctx, "dictate: cancelled", "", 1200);
     }
+    Ok(())
+}
+
+/// `dictate retarget`: while recording, re-lock the paste target to the
+/// currently focused X11 window/tmux pane and refresh the live overlay badge.
+pub fn cmd_retarget(ctx: &Ctx) -> Result<()> {
+    if ctx.c("DICTATE_LOCK_TARGET", "1") != "1" {
+        return Ok(());
+    }
+    let captured = (!cfg!(test))
+        .then(X::connect)
+        .and_then(Result::ok)
+        .and_then(|x| target::capture_locked_target(&x));
+    match captured {
+        Some(ref t) => {
+            let _ = target::save_locked_target(&ctx.paths.rundir, t);
+        }
+        None => {
+            let _ = std::fs::remove_file(target::locked_target_path(&ctx.paths.rundir));
+        }
+    }
+    let _ = daemon::request(&ctx.paths, "retarget");
     Ok(())
 }
 
@@ -1201,6 +1229,9 @@ pub(crate) fn transcribe_to_text(ctx: &Ctx, wav: &Path, entry: Option<&Path>, mo
     }
     if let Some(e) = entry {
         ctx.history.save_text(e, &raw, "transcript.raw.txt");
+        if ctx.c("DICTATE_FINAL", "whisper") == "transcribe" && !pass.used_fallback() {
+            ctx.history.save_text(e, &raw, "transcript.cohere.raw.txt");
+        }
     }
 
     let mut text = raw.clone();
@@ -1232,7 +1263,22 @@ pub(crate) fn transcribe_to_text(ctx: &Ctx, wav: &Path, entry: Option<&Path>, mo
         return Ok(TextOutcome::Noise(text));
     }
 
+    // Deterministic user-defined replacements (`final-fixes.txt` next to `keys.env`)
+    // run in <0.1 ms before optional cloud correction so obvious fixes never need
+    // an LLM roundtrip and short utterances skipped by the gate stay clean.
+    if !cfg!(test) {
+        let fixed_local = crate::boost::PreviewFixes::load_final().apply(&text);
+        if !fixed_local.is_empty() && fixed_local != text {
+            text = fixed_local;
+        }
+    }
+
     ctx.mark("correction_started");
+    let min_words: usize = ctx.c("DICTATE_CORRECT_MIN_WORDS", "0").parse().unwrap_or(0);
+    let mishearings_path = crate::correct::keys_file().with_file_name("mishearings.txt");
+    let skip_cloud_correct = ctx.c("DICTATE_CORRECT", "0") == "1"
+        && min_words > 0
+        && !crate::correct::needs_correction(&text, min_words, &mishearings_path);
     let corrected = match early
         .filter(|e| e.clean == text)
         .and_then(|e| Some((e.corrected?, e.corrected_by)))
@@ -1240,6 +1286,10 @@ pub(crate) fn transcribe_to_text(ctx: &Ctx, wav: &Path, entry: Option<&Path>, mo
         Some((fixed, via)) => Some(Ok(crate::correct::Corrected {
             text: fixed,
             via: via.unwrap_or_else(|| "pause pass".into()),
+        })),
+        None if skip_cloud_correct => Some(Ok(crate::correct::Corrected {
+            text: text.clone(),
+            via: "local".into(),
         })),
         None => {
             if entry.is_some() && !cfg!(test) && ctx.c("DICTATE_CORRECT", "0") == "1" {
@@ -1288,6 +1338,12 @@ pub(crate) fn transcribe_to_text(ctx: &Ctx, wav: &Path, entry: Option<&Path>, mo
         return Ok(TextOutcome::NoSpeech);
     }
 
+    // Deterministic code/path/flag backticking (`home.nix`, `src/main.rs`, `--release`)
+    // when formatting is enabled so even locally-gated utterances get clean Markdown.
+    let local_format =
+        ctx.c("DICTATE_CORRECT_FORMAT", "1") != "0" && ctx.c("DICTATE_LOCAL_FORMAT", "1") == "1";
+    text = text::format_code_spans(&text, local_format);
+
     // Style last: the blocklist above matches whisper's own wording.
     text = text::restyle(&text, ctx.c("DICTATE_STYLE", "0") == "1", &ctx.terms());
     if text.trim().is_empty() {
@@ -1325,6 +1381,8 @@ pub struct FinalPass {
     scribe: Option<std::result::Result<crate::elevenlabs::Scribe, String>>,
     /// `None`: correction is off; `Err`: on but unusable (missing key).
     corrector: Option<std::result::Result<Corrector, String>>,
+    /// Set to `true` if `DICTATE_FINAL=transcribe` fell back to Whisper on this clip.
+    fallback_used: std::sync::atomic::AtomicBool,
     log: PathBuf,
     scratch: PathBuf,
     min_peak: f64,
@@ -1401,10 +1459,15 @@ impl FinalPass {
             transcribe,
             scribe,
             corrector,
+            fallback_used: std::sync::atomic::AtomicBool::new(false),
             log: ctx.log.clone(),
             scratch: ctx.paths.datadir.clone(),
             min_peak: ctx.c("DICTATE_MIN_PEAK", "-45").parse().unwrap_or(-45.0),
         }
+    }
+
+    pub fn used_fallback(&self) -> bool {
+        self.fallback_used.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Recognize an on-disk mono16 WAV (optionally starting at `from_sample`),
@@ -1480,6 +1543,10 @@ impl FinalPass {
     }
 
     fn recognize_fallback(&self, samples: &[i16], context: Option<&str>) -> Result<String> {
+        if self.transcribe.is_some() {
+            self.fallback_used
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         match &self.scribe {
             Some(Ok(scribe)) => match scribe.transcribe(samples) {
                 Ok(text) => return Ok(text),

@@ -154,6 +154,12 @@ pub fn cmd_doctor(ctx: &Ctx) -> i32 {
     } else {
         show(Level::Ok, "vad   disabled (enable with DICTATE_VAD=1 if needed)".into());
     }
+    let sm = ctx.stream_model();
+    if Path::new(&sm).exists() {
+        show(Level::Ok, format!("stream model {sm}"));
+    } else {
+        show(Level::Warn, format!("stream model missing: {sm}"));
+    }
     if ctx.c("DICTATE_FINAL", "whisper") == "transcribe" {
         let fm = ctx.final_model();
         if Path::new(&fm).exists() {

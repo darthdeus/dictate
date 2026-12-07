@@ -40,7 +40,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -320,9 +320,8 @@ struct Recording {
     wav: PathBuf,
     early_path: PathBuf,
     edit_base: PathBuf,
-    /// Timestamp edit requests so a lagging preview applies them to the
-    /// corresponding audio rather than whichever chunk it is processing.
-    edits: Arc<EditMarks>,
+    /// Timestamp edit requests and retarget flags from the socket thread.
+    signals: Arc<LiveSignals>,
     thread: JoinHandle<(Session, Result<Captured>)>,
 }
 
@@ -330,6 +329,12 @@ struct Recording {
 /// finished, and the edited text before it.
 type Captured = (Vec<i16>, Option<EarlyPass>, Option<String>);
 type EditMarks = Mutex<VecDeque<(Instant, bool)>>;
+
+#[derive(Default)]
+struct LiveSignals {
+    edits: EditMarks,
+    retarget: AtomicBool,
+}
 
 /// `dictate daemon`: serve until killed. `load_ctx` is called per recording,
 /// so config edits apply to the next dictation without a restart.
@@ -473,7 +478,14 @@ pub fn run(load_ctx: &dyn Fn() -> Result<Ctx>) -> Result<()> {
             "edit-start" | "edit-end" => match &recording {
                 None => "idle".to_string(),
                 Some(r) => {
-                    r.edits.lock().unwrap().push_back((Instant::now(), line.trim() == "edit-start"));
+                    r.signals.edits.lock().unwrap().push_back((Instant::now(), line.trim() == "edit-start"));
+                    "ok".to_string()
+                }
+            },
+            "retarget" => match &recording {
+                None => "idle".to_string(),
+                Some(r) => {
+                    r.signals.retarget.store(true, Ordering::SeqCst);
                     "ok".to_string()
                 }
             },
@@ -542,18 +554,18 @@ fn start(
     let edit_base = edit_base_path(&ctx.paths);
     let _ = std::fs::remove_file(&edit_base);
     let flag = stop.clone();
-    let edits = Arc::new(EditMarks::default());
-    let marks = edits.clone();
+    let signals = Arc::new(LiveSignals::default());
+    let live_signals = signals.clone();
     let thread = std::thread::spawn(move || {
         let mut session = session;
         let recorder = Recorder { child, started: recorder_started, channels, chan };
-        let res = capture(&ctx, &mut session, recorder, flag, &marks, final_engine);
+        let res = capture(&ctx, &mut session, recorder, flag, &live_signals, final_engine);
         if let Err(e) = &res {
             append_log(&ctx.log, &format!("dictate daemon: capture failed: {e:#}"));
         }
         (session, res)
     });
-    Ok(Recording { recorder, _reload_lock: reload_lock, pidfile, stop, wav, early_path, edit_base, edits, thread })
+    Ok(Recording { recorder, _reload_lock: reload_lock, pidfile, stop, wav, early_path, edit_base, signals, thread })
 }
 
 fn stop(r: Recording) -> (Session, String) {
@@ -730,7 +742,7 @@ fn capture(
     session: &mut Session,
     recorder: Recorder,
     stop: Arc<OnceLock<Instant>>,
-    marks: &EditMarks,
+    signals: &LiveSignals,
     final_engine: Option<Arc<FinalEngine>>,
 ) -> Result<Captured> {
     let Recorder { mut child, started: recorder_started, channels, chan } = recorder;
@@ -748,7 +760,7 @@ fn capture(
         let _ = child.wait();
         result
     });
-    let captured = process_capture(ctx, session, chunks, &level_path, &stop, marks, final_engine);
+    let captured = process_capture(ctx, session, chunks, &level_path, &stop, signals, final_engine);
     if captured.is_err() && !reader.is_finished() {
         crate::state::send_int(recorder_pid);
     }
@@ -782,11 +794,11 @@ fn process_capture(
     chunks: Receiver<AudioChunk>,
     level_path: &Path,
     stop: &OnceLock<Instant>,
-    marks: &EditMarks,
+    signals: &LiveSignals,
     final_engine: Option<Arc<FinalEngine>>,
 ) -> Result<Captured> {
     let setup_started = Instant::now();
-    let target_label = read_target_label(&ctx.paths.rundir);
+    let mut target_label = read_target_label(&ctx.paths.rundir);
     let overlay = Publisher { ctx, level_path, stop };
     overlay.show_as(&listening_label("Listening", target_label.as_deref()), "", "");
 
@@ -814,8 +826,12 @@ fn process_capture(
         longest_queue_wait = longest_queue_wait.max(queue_wait);
         audio.extend_from_slice(&mono);
         let mut redraw = false;
+        if signals.retarget.swap(false, Ordering::SeqCst) {
+            target_label = read_target_label(&ctx.paths.rundir);
+            redraw = true;
+        }
         let ready_marks = {
-            let mut marks = marks.lock().unwrap();
+            let mut marks = signals.edits.lock().unwrap();
             let ready = marks.iter().take_while(|(at, _)| *at <= captured_at).count();
             marks.drain(..ready).collect::<Vec<_>>()
         };

@@ -433,6 +433,7 @@ pub fn training_audio(history: &Path, bench: &Path) -> (f64, f64) {
         let s = secs(&entry.join("audio.wav"));
         total += s;
         if entry.join("transcript.elevenlabs.raw.txt").exists()
+            || entry.join("transcript.cohere.raw.txt").exists()
             || entry.join("transcript.gold.txt").exists()
         {
             labelled += s;

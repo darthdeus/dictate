@@ -6,6 +6,101 @@
 
 use std::collections::HashSet;
 
+const CODE_FILE_EXTS: &[&str] = &[
+    "rs", "py", "nix", "toml", "md", "json", "jsonl", "yaml", "yml", "sh", "lua", "ts", "tsx",
+    "js", "jsx", "c", "h", "cpp", "hpp", "go", "sql", "css", "html", "txt", "env", "lock", "cfg",
+    "conf", "service", "gguf", "wav", "pcm",
+];
+
+/// Deterministically wraps unmistakable code tokens (filenames with common
+/// code/config extensions like `home.nix` / `CLAUDE.md` / `src/main.rs`,
+/// unix paths like `~/.config/dictate/config.toml`, and CLI `--flags`) in
+/// Markdown backticks, skipping anything already inside backticks or URLs.
+pub fn format_code_spans(text: &str, enabled: bool) -> String {
+    if !enabled || text.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut in_code = false;
+    let mut i = 0;
+    while i < text.len() {
+        let c = text[i..].chars().next().unwrap();
+        if c == '`' {
+            in_code = !in_code;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c.is_whitespace() || in_code {
+            out.push(c);
+            i += c.len_utf8();
+            continue;
+        }
+        let start = i;
+        while i < text.len() {
+            let ch = text[i..].chars().next().unwrap();
+            if ch.is_whitespace() || ch == '`' {
+                break;
+            }
+            i += ch.len_utf8();
+        }
+        let tok = &text[start..i];
+        let trimmed_lead = tok.trim_start_matches(['(', '[', '{', '"', '\'']);
+        let lead = &tok[..tok.len() - trimmed_lead.len()];
+        let core = trimmed_lead.trim_end_matches([')', ']', '}', '"', '\'', ',', '.', '?', '!', ':', ';']);
+        let trail = &trimmed_lead[core.len()..];
+        if is_code_span_token(core) {
+            out.push_str(lead);
+            out.push('`');
+            out.push_str(core);
+            out.push('`');
+            out.push_str(trail);
+        } else {
+            out.push_str(tok);
+        }
+    }
+    out
+}
+
+fn is_code_span_token(core: &str) -> bool {
+    if core.len() < 3 || core.contains("://") || core.contains('`') {
+        return false;
+    }
+    // CLI long flag: `--release`, `--if-changed`.
+    if let Some(rest) = core.strip_prefix("--") {
+        return rest.len() >= 2
+            && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            && rest.chars().any(|c| c.is_ascii_alphabetic());
+    }
+    // Explicit unix path prefix: `~/...`, `./...`, `../...`, or multi-segment `/a/b`.
+    if (core.starts_with("~/") || core.starts_with("./") || core.starts_with("../"))
+        && core.len() > 3
+        && core.chars().all(|c| c.is_ascii_alphanumeric() || "/._-~".contains(c))
+    {
+        return true;
+    }
+    if core.starts_with('/')
+        && core.matches('/').count() >= 2
+        && core.chars().all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
+    {
+        return true;
+    }
+    // Filename (optional relative dir prefix) with a known code/config extension.
+    if let Some((stem_path, ext)) = core.rsplit_once('.') {
+        let ext_lower = ext.to_ascii_lowercase();
+        if !CODE_FILE_EXTS.contains(&ext_lower.as_str()) {
+            return false;
+        }
+        let name = stem_path.rsplit('/').next().unwrap_or(stem_path);
+        return !name.is_empty()
+            && name.chars().any(|c| c.is_ascii_alphanumeric())
+            && stem_path
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "/._-~".contains(c));
+    }
+    false
+}
+
 /// Default stock-hallucination blocklist (lowercased, punctuation stripped).
 pub const DEFAULT_NOISE_PHRASES: &str = "you|thank you|thanks|thanks for watching|thank you for watching|bye|goodbye|okay|so|uh|um|hmm|mm|ah|oh|please subscribe|subtitles by the amaraorg community|amaraorg";
 
@@ -913,5 +1008,23 @@ mod tests {
             restyle(&combo, true, ""),
             "second thought\n\n- alpha\n- beta, etc"
         );
+    }
+
+    #[test]
+    fn format_code_spans_wraps_files_paths_and_flags_safely() {
+        assert_eq!(
+            format_code_spans("remove it from home.nix and check src/main.rs with --release.", true),
+            "remove it from `home.nix` and check `src/main.rs` with `--release`."
+        );
+        assert_eq!(
+            format_code_spans("open CLAUDE.md and ~/.config/dictate/config.toml", true),
+            "open `CLAUDE.md` and `~/.config/dictate/config.toml`"
+        );
+        // Never double-wrap, never wrap URLs, domain names, or prose slashes.
+        assert_eq!(
+            format_code_spans("keep `home.nix`, itch.io, https://example.com/a.rs, yes/no and 3.5", true),
+            "keep `home.nix`, itch.io, https://example.com/a.rs, yes/no and 3.5"
+        );
+        assert_eq!(format_code_spans("open home.nix", false), "open home.nix");
     }
 }

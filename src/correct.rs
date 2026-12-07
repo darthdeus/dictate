@@ -621,6 +621,52 @@ pub fn record_outcome(state_dir: &std::path::Path, error: Option<&str>) -> Optio
     Some(streak)
 }
 
+fn normalize_trigger_tok(w: &str) -> String {
+    w.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '.')
+        .trim_end_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase()
+}
+
+/// Returns `true` when `text` should be sent to the cloud corrector.
+/// When `min_words == 0`, every non-empty transcript is sent. When `min_words > 0`,
+/// short utterances with fewer than `min_words` words skip the LLM call unless
+/// they contain a known ambiguous trigger phrase from `mishearings_path`.
+pub fn needs_correction(text: &str, min_words: usize, mishearings_path: &std::path::Path) -> bool {
+    if min_words == 0 {
+        return true;
+    }
+    let toks: Vec<String> = text
+        .split_whitespace()
+        .map(normalize_trigger_tok)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if toks.len() >= min_words {
+        return true;
+    }
+    let triggers = mishearing_triggers(mishearings_path);
+    triggers.iter().any(|phrase| {
+        let n = phrase.len();
+        n > 0 && toks.len() >= n && toks.windows(n).any(|w| w == phrase.as_slice())
+    })
+}
+
+fn mishearing_triggers(path: &std::path::Path) -> Vec<Vec<String>> {
+    std::fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.split('#').next().unwrap_or(""))
+        .filter_map(|l| l.split_once("->"))
+        .map(|(heard, _)| {
+            heard
+                .split_whitespace()
+                .map(normalize_trigger_tok)
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<_>>()
+        })
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
 /// The prompt suffix for a `heard -> meant` list; empty when there is none.
 fn mishearings(path: &std::path::Path) -> String {
     let pairs: Vec<String> = std::fs::read_to_string(path).unwrap_or_default().lines()
@@ -1138,5 +1184,22 @@ mod tests {
         assert!(!store.contains_key("k:3"));
         assert!(store.contains_key("k:4"));
         assert!(store.contains_key("k:19"));
+    }
+
+    #[test]
+    fn needs_correction_skips_short_plain_but_keeps_triggers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mishearings.txt");
+        std::fs::write(&path, "# comment\nCloud -> Claude\nwritten PC -> written NPC\n").unwrap();
+        // min_words = 0 always corrects.
+        assert!(needs_correction("yeah", 0, &path));
+        // Short plain utterances skip LLM.
+        assert!(!needs_correction("Yeah, let's do it.", 6, &path));
+        assert!(!needs_correction("Can you take a look?", 6, &path));
+        // Long utterances always correct.
+        assert!(needs_correction("Okay so I want to check this out right now", 6, &path));
+        // Short utterances containing a mishearing trigger still correct.
+        assert!(needs_correction("Check the cloud code.", 6, &path));
+        assert!(needs_correction("Fix the written PC.", 6, &path));
     }
 }

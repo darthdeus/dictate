@@ -86,6 +86,7 @@ impl Action {
             Action::Talk { sentence: true } => "talk .".into(),
             Action::Run("retry") => "re-paste".into(),
             Action::Run("learn") => "✓ learn".into(),
+            Action::Run("retarget") => "⌖ retarget".into(),
             Action::Nav(Nav::Window(s)) => if *s > 0 { "window →" } else { "← window" }.into(),
             Action::Nav(Nav::Pane(s)) => if *s > 0 { "pane →" } else { "← pane" }.into(),
             Action::Key(chord) => match chord.as_str() {
@@ -117,7 +118,7 @@ const DEFAULT_BINDINGS: &str =
     "f19=talk f17=talk f15=talk-sentence f16=cancel f13=layer f20=window-prev f21=window-next f22=pane-next";
 const DEFAULT_LAYER2: &str = "f14=learn f18=retry";
 /// While a talk key is held: chords with it.
-const DEFAULT_TALKING: &str = "f18=edit";
+const DEFAULT_TALKING: &str = "f18=edit f14=retarget";
 
 /// Which bindings are in effect: layer 1, the layer key held, or a talk key
 /// held (`DICTATE_HOTKEYS_TALKING`). The layer key wins over talking.
@@ -148,6 +149,7 @@ fn parse_bindings(s: &str) -> Result<Vec<(u8, Action)>> {
                 "cancel" => Action::Run("cancel"),
                 "retry" => Action::Run("retry"),
                 "learn" => Action::Run("learn"),
+                "retarget" => Action::Run("retarget"),
                 "window-prev" => Action::Nav(Nav::Window(-1)),
                 "window-next" => Action::Nav(Nav::Window(1)),
                 "pane-prev" => Action::Nav(Nav::Pane(-1)),
