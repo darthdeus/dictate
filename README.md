@@ -63,9 +63,9 @@ mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/dictate"
 cp config.example.toml "${XDG_CONFIG_HOME:-$HOME/.config}/dictate/config.toml"
 ```
 
-The streaming engine pins the `phrase-boost` commit of our `transcribe.cpp`
-fork (`https://github.com/darthdeus/transcribe.cpp` in `Cargo.toml`), which
-adds glossary phrase boosting not yet upstream.
+The streaming preview and optional resident offline final pass (such as Cohere
+Transcribe 2.0) pin upstream `handy-computer/transcribe.cpp` (`0.6.0` in
+`Cargo.toml`).
 
 `shell.nix` provides the toolchain (Rust, CMake, Vulkan headers and shader
 compiler for the transcribe.cpp streaming engine): `nix-shell --run 'cargo
@@ -223,9 +223,12 @@ separate dictation/clipboard/runtime state.
 
 With `dictate daemon` running, the live preview comes from the Nemotron
 streaming model (transcribe.cpp, `DICTATE_STREAM_MODEL`), and the final pass
-(whisper or `DICTATE_FINAL=elevenlabs`, then the optional `DICTATE_CORRECT`
-LLM correction) already runs during pauses, so a dictation that ends in a
-pause is ready on release. Each pause pass recognizes only the audio since
+(whisper, `DICTATE_FINAL=transcribe` with a resident offline `transcribe.cpp`
+GGUF such as Cohere Transcribe 2.0 via `DICTATE_FINAL_MODEL` and
+`DICTATE_FINAL_STYLE=clean|verbatim`, or `DICTATE_FINAL=elevenlabs`, then the
+optional `DICTATE_CORRECT` LLM correction) already runs during pauses, so a
+dictation that ends in a pause is ready on release. Each pause pass recognizes
+only the audio since
 the previous pause (cut inside the silence, with the text so far as whisper
 context) and the correction runs on the whole text, so every second of audio
 is recognized once and release only has to recognize what followed the last

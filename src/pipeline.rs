@@ -189,12 +189,35 @@ impl Ctx {
     pub fn state_dir(&self) -> PathBuf {
         self.log.parent().map(Path::to_path_buf).unwrap_or_default()
     }
+    pub(crate) fn final_model(&self) -> String {
+        self.cfg.get("DICTATE_FINAL_MODEL").map(str::to_string).unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            format!("{home}/.local/share/transcribe/cohere-transcribe-2.0-Q8_0.gguf")
+        })
+    }
+    pub(crate) fn final_style(&self) -> String {
+        self.c("DICTATE_FINAL_STYLE", "clean")
+    }
     pub(crate) fn final_label(&self) -> String {
-        let mut label = if self.c("DICTATE_FINAL", "whisper") == "elevenlabs" {
-            format!("Rust \u{b7} final: elevenlabs {}", self.c("DICTATE_ELEVENLABS_MODEL", crate::elevenlabs::DEFAULT_MODEL))
-        } else {
-            let whisper = Path::new(&self.model()).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            format!("Rust \u{b7} final: whisper {}", whisper.trim_start_matches("ggml-"))
+        let mut label = match self.c("DICTATE_FINAL", "whisper").as_str() {
+            "elevenlabs" => format!(
+                "Rust \u{b7} final: elevenlabs {}",
+                self.c("DICTATE_ELEVENLABS_MODEL", crate::elevenlabs::DEFAULT_MODEL)
+            ),
+            "transcribe" => {
+                let stem = Path::new(&self.final_model())
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                format!("Rust \u{b7} final: {stem}")
+            }
+            _ => {
+                let whisper = Path::new(&self.model())
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                format!("Rust \u{b7} final: whisper {}", whisper.trim_start_matches("ggml-"))
+            }
         };
         if self.c("DICTATE_CORRECT", "0") == "1" {
             let model = self.c("DICTATE_CORRECT_MODEL", crate::correct::DEFAULT_MODEL);
@@ -1000,7 +1023,11 @@ fn notify_done(ctx: &Ctx, label: &str, raw: &str, text: &str, entry: Option<&Pat
     if let Ok(samples) = wav::read_mono16(&wav) {
         parts.push(mic_row(&samples));
     }
-    let engine = if ctx.c("DICTATE_FINAL", "whisper") == "elevenlabs" { "elevenlabs" } else { "whisper" };
+    let engine = match ctx.c("DICTATE_FINAL", "whisper").as_str() {
+        "elevenlabs" => "elevenlabs",
+        "transcribe" => "cohere2",
+        _ => "whisper",
+    };
     let tail = ctx.tail.get();
     if at("early_pass_used").is_some() {
         parts.push("final pass\tin pause\t".into());
@@ -1131,12 +1158,12 @@ pub(crate) fn transcribe_to_text(ctx: &Ctx, wav: &Path, entry: Option<&Path>, mo
             ctx.mark("early_segments_used");
             ctx.tail.set(Some((e.segments, (samples.len() - until) as f64 / wav::RATE as f64)));
             let context = e.corrected.as_deref().unwrap_or(&e.clean);
-            match pass.recognize(&samples[until..], Some(context)) {
+            match pass.recognize_wav(&feed, until, &samples[until..], Some(context)) {
                 Ok(t) => Ok(crate::segment::join(&e.raw, &t)),
                 Err(err) => {
                     append_log(&ctx.log, &format!("note: tail pass failed, recognizing the whole clip: {err:#}"));
                     ctx.tail.set(None);
-                    pass.whisper(&samples)
+                    pass.recognize_wav(&feed, 0, &samples, None)
                 }
             }
         }
@@ -1154,7 +1181,7 @@ pub(crate) fn transcribe_to_text(ctx: &Ctx, wav: &Path, entry: Option<&Path>, mo
             transcribe::transcribe_parakeet(&feed, &pc, &ctx.log)
         }
         (None, Engine::Whisper) => match wav::read_mono16(&feed) {
-            Ok(samples) => pass.whisper(&samples),
+            Ok(samples) => pass.recognize_wav(&feed, 0, &samples, None),
             Err(_) => transcribe::transcribe_whisper(&feed, &pass.whisper, &ctx.log),
         },
     };
@@ -1277,11 +1304,22 @@ pub(crate) fn transcribe_to_text(ctx: &Ctx, wav: &Path, entry: Option<&Path>, mo
     Ok(TextOutcome::Ready { raw, text })
 }
 
-/// The final pass after capture: whisper, then the optional correction. The
+enum FinalTranscribe {
+    /// Inside `dictate-daemon`: call the resident model directly in memory.
+    InProcess(std::sync::Arc<daemon::FinalEngine>),
+    /// In CLI `stop`/`replay`/`segbench`: ask the resident daemon over its socket.
+    Daemon(Box<Paths>),
+}
+
+/// The final pass after capture: resident `transcribe.cpp` model (e.g. Cohere
+/// Transcribe 2.0), ElevenLabs, or whisper, then optional correction. The
 /// daemon also runs it while you pause, so a dictation that ends in a pause
 /// is ready the moment the key comes up (`EarlyPass`).
 pub struct FinalPass {
     whisper: WhisperConfig,
+    /// `DICTATE_FINAL=transcribe`: resident offline `transcribe.cpp` model
+    /// (e.g. Cohere Transcribe 2.0); whisper stays the fallback on failure.
+    transcribe: Option<(FinalTranscribe, String, String)>,
     /// `DICTATE_FINAL=elevenlabs`: recognize with ElevenLabs instead of
     /// whisper; whisper stays the fallback when the request fails.
     scribe: Option<std::result::Result<crate::elevenlabs::Scribe, String>>,
@@ -1318,10 +1356,21 @@ impl FinalPass {
     /// `purpose` labels its paid requests in the usage log: `early` for the
     /// daemon's pause passes, `final` after release.
     pub fn new(ctx: &Ctx, purpose: &'static str) -> Self {
+        Self::with_engine(ctx, purpose, None)
+    }
+
+    /// Same as [`Self::new`], optionally attaching the daemon's resident
+    /// in-process `FinalEngine` so pause/edit passes avoid socket/WAV I/O.
+    pub fn with_engine(
+        ctx: &Ctx,
+        purpose: &'static str,
+        engine: Option<std::sync::Arc<daemon::FinalEngine>>,
+    ) -> Self {
         let meter = crate::usage::Meter::new(&ctx.state_dir(), &ctx.cfg, purpose);
+        let lang = ctx.c("DICTATE_LANG", "auto");
         let mut whisper = WhisperConfig::new(
             &ctx.server(), &ctx.model(),
-            &ctx.c("DICTATE_LANG", "auto"), &ctx.c("DICTATE_PROMPT", ""),
+            &lang, &ctx.c("DICTATE_PROMPT", ""),
             ctx.c("DICTATE_THREADS", "8").parse().unwrap_or(8));
         if ctx.c("DICTATE_VAD", "0") == "1" {
             let vm = ctx.vad_model();
@@ -1335,18 +1384,53 @@ impl FinalPass {
             .then(|| Corrector::from_config(&ctx.cfg, &ctx.terms())
                 .map(|c| Corrector { meter: Some(meter.clone()), recent_context, ..c })
                 .map_err(|e| format!("{e:#}")));
-        let scribe = (ctx.c("DICTATE_FINAL", "whisper") == "elevenlabs")
+        let final_mode = ctx.c("DICTATE_FINAL", "whisper");
+        let transcribe = (final_mode == "transcribe").then(|| {
+            let backend = match engine {
+                Some(eng) => FinalTranscribe::InProcess(eng),
+                None => FinalTranscribe::Daemon(Box::new(ctx.paths.clone())),
+            };
+            (backend, lang, ctx.final_style())
+        });
+        let scribe = (final_mode == "elevenlabs")
             .then(|| crate::elevenlabs::Scribe::from_config(&ctx.cfg, &ctx.terms())
                 .map(|mut s| { s.meter = Some(meter.clone()); s })
                 .map_err(|e| format!("{e:#}")));
         Self {
             whisper,
+            transcribe,
             scribe,
             corrector,
             log: ctx.log.clone(),
             scratch: ctx.paths.datadir.clone(),
             min_peak: ctx.c("DICTATE_MIN_PEAK", "-45").parse().unwrap_or(-45.0),
         }
+    }
+
+    /// Recognize an on-disk mono16 WAV (optionally starting at `from_sample`),
+    /// avoiding a scratch WAV rewrite when delegating to the resident daemon.
+    pub fn recognize_wav(
+        &self,
+        wav: &Path,
+        from_sample: usize,
+        samples: &[i16],
+        context: Option<&str>,
+    ) -> Result<String> {
+        if let Some((FinalTranscribe::Daemon(paths), lang, style)) = &self.transcribe {
+            match daemon::request_transcribe(paths, wav, from_sample, lang, style) {
+                Some(Ok(text)) => return Ok(text),
+                Some(Err(e)) => append_log(
+                    &self.log,
+                    &format!("note: daemon final transcribe failed, using whisper: {e:#}"),
+                ),
+                None => append_log(
+                    &self.log,
+                    "note: daemon final transcribe unavailable, using whisper",
+                ),
+            }
+            return self.recognize_fallback(samples, context);
+        }
+        self.recognize(samples, context)
     }
 
     /// Whisper's text for 16 kHz mono samples. Long clips go in pieces cut
@@ -1356,12 +1440,46 @@ impl FinalPass {
         self.recognize(samples, None)
     }
 
-    /// `whisper`, for a segment of a longer recording when `context` is
-    /// given: the text recognized before it goes after whisper's prompt, and
-    /// each piece of a long segment gets the pieces before it the same way,
-    /// so sentences carry across the joins. ElevenLabs takes no such
-    /// context, only the glossary as keyterms.
+    /// Recognize a segment of 16 kHz mono samples. Uses the resident
+    /// `transcribe.cpp` model or ElevenLabs when configured, falling back to
+    /// whisper on failure.
     pub fn recognize(&self, samples: &[i16], context: Option<&str>) -> Result<String> {
+        if let Some((backend, lang, style)) = &self.transcribe {
+            let res = match backend {
+                FinalTranscribe::InProcess(eng) => Some(eng.transcribe(samples, lang, style)),
+                FinalTranscribe::Daemon(paths) => {
+                    use std::sync::atomic::{AtomicU64, Ordering};
+                    static REQ: AtomicU64 = AtomicU64::new(0);
+                    let n = REQ.fetch_add(1, Ordering::Relaxed);
+                    let tmp = self.scratch.join(format!(
+                        "dictate-final-{}-{n}.wav",
+                        std::process::id()
+                    ));
+                    if wav::write_mono16(&tmp, samples).is_ok() {
+                        let out = daemon::request_transcribe(paths, &tmp, 0, lang, style);
+                        let _ = std::fs::remove_file(&tmp);
+                        out
+                    } else {
+                        None
+                    }
+                }
+            };
+            match res {
+                Some(Ok(text)) => return Ok(text),
+                Some(Err(e)) => append_log(
+                    &self.log,
+                    &format!("note: final transcribe failed, using whisper: {e:#}"),
+                ),
+                None => append_log(
+                    &self.log,
+                    "note: final transcribe unavailable, using whisper",
+                ),
+            }
+        }
+        self.recognize_fallback(samples, context)
+    }
+
+    fn recognize_fallback(&self, samples: &[i16], context: Option<&str>) -> Result<String> {
         match &self.scribe {
             Some(Ok(scribe)) => match scribe.transcribe(samples) {
                 Ok(text) => return Ok(text),

@@ -46,7 +46,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use transcribe_cpp::{Model, ParakeetStreamOptions, RunOptions, Session, StreamExtension, StreamOptions};
+use transcribe_cpp::{
+    Model, ParakeetStreamOptions, RunOptions, Session, StreamExtension, StreamOptions,
+    TimestampKind, TranscriptStyle,
+};
 
 use crate::overlay::{JsonFileOverlay, OverlayBackend, OverlayMessage, Phase};
 use crate::paths::Paths;
@@ -134,6 +137,152 @@ fn handle_correct_request(mut conn: UnixStream, ctx: Ctx, req: CorrectReq) {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TranscribeReq {
+    wav: String,
+    #[serde(default)]
+    from_sample: usize,
+    #[serde(default)]
+    language: String,
+    #[serde(default)]
+    style: String,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TranscribeReply {
+    #[serde(default)]
+    ok: Option<String>,
+    #[serde(default)]
+    err: Option<String>,
+}
+
+/// Maps `DICTATE_FINAL_STYLE` (`clean` | `verbatim` | `default`) to `transcribe-cpp`.
+pub fn parse_transcript_style(style: &str) -> TranscriptStyle {
+    match style.trim().to_ascii_lowercase().as_str() {
+        "clean" => TranscriptStyle::Clean,
+        "verbatim" => TranscriptStyle::Verbatim,
+        _ => TranscriptStyle::Default,
+    }
+}
+
+/// Resident offline final-pass recognizer (e.g. Cohere Transcribe 2.0) kept
+/// warm in VRAM inside `dictate-daemon`, shared by in-process pause/edit passes
+/// and non-blocking `transcribe <json>` socket requests from `dictate stop`.
+pub struct FinalEngine {
+    session: Mutex<Session>,
+    model_path: PathBuf,
+    arch: String,
+    backend: String,
+}
+
+impl FinalEngine {
+    pub fn load(model_path: &Path, lang: &str, style: &str) -> Result<Self> {
+        let model = Model::load(model_path)
+            .with_context(|| format!("loading final model {}", model_path.display()))?;
+        let arch = model.arch().to_string();
+        let backend = model.backend().to_string();
+        let mut session = model.session()?;
+        let lang_opt = (!lang.is_empty() && lang != "auto").then(|| lang.to_string());
+        let style_val = parse_transcript_style(style);
+        // Compile Vulkan encoder/decoder pipelines across short, medium, and
+        // long duration buckets at startup so the first real dictation hits
+        // steady-state ~40-100 ms instead of a multi-second shader JIT spike.
+        let opts = RunOptions {
+            language: lang_opt,
+            timestamps: TimestampKind::None,
+            transcript_style: style_val,
+            ..Default::default()
+        };
+        for secs in [1.5_f64, 5.0, 12.0, 25.0] {
+            let n = (RATE as f64 * secs) as usize;
+            let silence = vec![0.0f32; n];
+            let _ = session.run(&silence, &opts);
+        }
+        Ok(Self {
+            session: Mutex::new(session),
+            model_path: model_path.to_path_buf(),
+            arch,
+            backend,
+        })
+    }
+
+    pub fn model_path(&self) -> &Path {
+        &self.model_path
+    }
+
+    pub fn arch(&self) -> &str {
+        &self.arch
+    }
+
+    pub fn backend(&self) -> &str {
+        &self.backend
+    }
+
+    pub fn transcribe(&self, samples: &[i16], lang: &str, style: &str) -> Result<String> {
+        // Cohere Transcribe 2 rejects audio shorter than two frame hops (320 samples / 20 ms).
+        if samples.len() < 320 {
+            return Ok(String::new());
+        }
+        let pcm: Vec<f32> = samples.iter().map(|&s| s as f32 / 32768.0).collect();
+        let opts = RunOptions {
+            language: (!lang.is_empty() && lang != "auto").then(|| lang.to_string()),
+            timestamps: TimestampKind::None,
+            transcript_style: parse_transcript_style(style),
+            ..Default::default()
+        };
+        let mut guard = self.session.lock().unwrap();
+        let transcript = guard.run(&pcm, &opts)?;
+        Ok(transcript.text)
+    }
+}
+
+/// Asks the resident daemon to recognize `wav[from_sample..]` using its warm
+/// in-VRAM final model (`DICTATE_FINAL=transcribe`). Returns `None` if no
+/// daemon is running or it does not understand `transcribe`, so the caller can
+/// fall back to Whisper.
+pub fn request_transcribe(
+    paths: &Paths,
+    wav: &Path,
+    from_sample: usize,
+    language: &str,
+    style: &str,
+) -> Option<Result<String>> {
+    let payload = serde_json::to_string(&TranscribeReq {
+        wav: wav.display().to_string(),
+        from_sample,
+        language: language.to_string(),
+        style: style.to_string(),
+    })
+    .ok()?;
+    let mut s = UnixStream::connect(socket_path(paths)).ok()?;
+    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = s.set_read_timeout(Some(Duration::from_secs(60)));
+    writeln!(s, "transcribe {payload}").ok()?;
+    let mut reply = String::new();
+    BufReader::new(s).read_line(&mut reply).ok()?;
+    let parsed: TranscribeReply = serde_json::from_str(reply.trim()).ok()?;
+    if let Some(text) = parsed.ok {
+        return Some(Ok(text));
+    }
+    parsed.err.map(|e| Err(anyhow::anyhow!("{e}")))
+}
+
+fn handle_transcribe_request(mut conn: UnixStream, engine: Arc<FinalEngine>, req: TranscribeReq) {
+    let res = wav::read_mono16(Path::new(&req.wav)).and_then(|samples| {
+        if req.from_sample >= samples.len() {
+            return Ok(String::new());
+        }
+        engine.transcribe(&samples[req.from_sample..], &req.language, &req.style)
+    });
+    let reply = match res {
+        Ok(text) => TranscribeReply { ok: Some(text), err: None },
+        Err(e) => TranscribeReply { ok: None, err: Some(format!("{e:#}")) },
+    };
+    if let Ok(json) = serde_json::to_string(&reply) {
+        let _ = writeln!(conn, "{json}");
+    }
+}
+
 fn stream_model(ctx: &Ctx) -> String {
     ctx.cfg.get("DICTATE_STREAM_MODEL").map(str::to_string).unwrap_or_else(|| {
         let home = std::env::var("HOME").unwrap_or_default();
@@ -148,28 +297,17 @@ fn right_context(ctx: &Ctx) -> i32 {
 }
 
 fn stream_options(right: i32) -> StreamOptions {
-    stream_options_boosted(right, None)
-}
-
-/// Stream setup for a dictation: the glossary phrase boost (`boost.rs`)
-/// goes in as the run vocabulary plus its weight.
-fn boosted_stream(ctx: &Ctx) -> (RunOptions, StreamOptions) {
-    let boost = crate::boost::preview_boost(&ctx.cfg);
-    let weight = boost.as_ref().map(|(_, w)| *w);
-    let run = RunOptions { vocabulary: boost.map(|(t, _)| t).unwrap_or_default(), ..Default::default() };
-    (run, stream_options_boosted(right_context(ctx), weight))
-}
-
-fn stream_options_boosted(right: i32, boost: Option<f32>) -> StreamOptions {
     StreamOptions {
         family: Some(StreamExtension::ParakeetStream(ParakeetStreamOptions {
             att_context_right: Some(right),
-            // Negative = off: no vocabulary, no boost (the library default
-            // would otherwise apply to a non-empty vocabulary).
-            vocabulary_boost: Some(boost.unwrap_or(-1.0)),
         })),
         ..Default::default()
     }
+}
+
+/// Stream setup for a dictation.
+fn boosted_stream(ctx: &Ctx) -> (RunOptions, StreamOptions) {
+    (RunOptions::default(), stream_options(right_context(ctx)))
 }
 
 struct Recording {
@@ -203,6 +341,31 @@ pub fn run(load_ctx: &dyn Fn() -> Result<Ctx>) -> Result<()> {
     warm_up(session.as_mut().unwrap(), right_context(&ctx))?;
     eprintln!("dictate daemon: {} on {} ready in {:.1}s", model.arch(), model.backend(), t.elapsed().as_secs_f64());
 
+    let final_engine = if ctx.c("DICTATE_FINAL", "whisper") == "transcribe" {
+        let path = PathBuf::from(ctx.final_model());
+        let tf = Instant::now();
+        match FinalEngine::load(&path, &ctx.c("DICTATE_LANG", "auto"), &ctx.final_style()) {
+            Ok(eng) => {
+                eprintln!(
+                    "dictate daemon: final {} ({}) on {} ready in {:.1}s",
+                    eng.arch(),
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
+                    eng.backend(),
+                    tf.elapsed().as_secs_f64()
+                );
+                Some(Arc::new(eng))
+            }
+            Err(e) => {
+                let msg = format!("dictate daemon: could not load final model {}: {e:#}", path.display());
+                eprintln!("{msg}");
+                append_log(&ctx.log, &msg);
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let sock = socket_path(&ctx.paths);
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).with_context(|| format!("binding {}", sock.display()))?;
@@ -214,6 +377,35 @@ pub fn run(load_ctx: &dyn Fn() -> Result<Ctx>) -> Result<()> {
             continue;
         }
         let trimmed = line.trim();
+        if let Some(payload) = trimmed.strip_prefix("transcribe ") {
+            match serde_json::from_str::<TranscribeReq>(payload) {
+                Ok(req) => match &final_engine {
+                    Some(engine) => {
+                        let engine = Arc::clone(engine);
+                        std::thread::spawn(move || handle_transcribe_request(conn, engine, req));
+                        continue;
+                    }
+                    None => {
+                        if let Ok(json) = serde_json::to_string(&TranscribeReply {
+                            ok: None,
+                            err: Some("no resident final model loaded in daemon".into()),
+                        }) {
+                            let _ = writeln!(conn, "{json}");
+                        }
+                        continue;
+                    }
+                },
+                Err(e) => {
+                    if let Ok(json) = serde_json::to_string(&TranscribeReply {
+                        ok: None,
+                        err: Some(format!("invalid transcribe request: {e}")),
+                    }) {
+                        let _ = writeln!(conn, "{json}");
+                    }
+                    continue;
+                }
+            }
+        }
         if let Some(payload) = trimmed.strip_prefix("correct ") {
             match serde_json::from_str::<CorrectReq>(payload) {
                 Ok(req) => match load_ctx() {
@@ -251,7 +443,7 @@ pub fn run(load_ctx: &dyn Fn() -> Result<Ctx>) -> Result<()> {
                         session = Some(s);
                         format!("error {e:#}")
                     }
-                    Ok(c) => match start(c, s) {
+                    Ok(c) => match start(c, s, final_engine.clone()) {
                         Ok(r) => {
                             recording = Some(r);
                             "ok".to_string()
@@ -286,6 +478,10 @@ pub fn run(load_ctx: &dyn Fn() -> Result<Ctx>) -> Result<()> {
                 }
             },
             "status" => if recording.is_some() { "recording" } else { "idle" }.to_string(),
+            "final-status" => match &final_engine {
+                Some(eng) => format!("ok {} ({} on {})", eng.model_path().display(), eng.arch(), eng.backend()),
+                None => "none".to_string(),
+            },
             other => format!("error unknown request {other:?}"),
         };
         let _ = writeln!(conn, "{reply}");
@@ -307,7 +503,11 @@ fn warm_up(session: &mut Session, right: i32) -> Result<()> {
 
 /// Spawns the recorder and the capture thread. On failure the session comes
 /// back with the error, so the daemon keeps serving.
-fn start(ctx: Ctx, session: Session) -> std::result::Result<Recording, (Session, anyhow::Error)> {
+fn start(
+    ctx: Ctx,
+    session: Session,
+    final_engine: Option<Arc<FinalEngine>>,
+) -> std::result::Result<Recording, (Session, anyhow::Error)> {
     let channels = ctx.channels() as usize;
     let chan = ctx.chan() as usize;
     if chan >= channels {
@@ -347,7 +547,7 @@ fn start(ctx: Ctx, session: Session) -> std::result::Result<Recording, (Session,
     let thread = std::thread::spawn(move || {
         let mut session = session;
         let recorder = Recorder { child, started: recorder_started, channels, chan };
-        let res = capture(&ctx, &mut session, recorder, flag, &marks);
+        let res = capture(&ctx, &mut session, recorder, flag, &marks, final_engine);
         if let Err(e) = &res {
             append_log(&ctx.log, &format!("dictate daemon: capture failed: {e:#}"));
         }
@@ -531,6 +731,7 @@ fn capture(
     recorder: Recorder,
     stop: Arc<OnceLock<Instant>>,
     marks: &EditMarks,
+    final_engine: Option<Arc<FinalEngine>>,
 ) -> Result<Captured> {
     let Recorder { mut child, started: recorder_started, channels, chan } = recorder;
     let out = child.stdout.take().context("recorder has no stdout")?;
@@ -547,7 +748,7 @@ fn capture(
         let _ = child.wait();
         result
     });
-    let captured = process_capture(ctx, session, chunks, &level_path, &stop, marks);
+    let captured = process_capture(ctx, session, chunks, &level_path, &stop, marks, final_engine);
     if captured.is_err() && !reader.is_finished() {
         crate::state::send_int(recorder_pid);
     }
@@ -582,6 +783,7 @@ fn process_capture(
     level_path: &Path,
     stop: &OnceLock<Instant>,
     marks: &EditMarks,
+    final_engine: Option<Arc<FinalEngine>>,
 ) -> Result<Captured> {
     let setup_started = Instant::now();
     let target_label = read_target_label(&ctx.paths.rundir);
@@ -591,7 +793,7 @@ fn process_capture(
     let (run, opts) = boosted_stream(ctx);
     let mut stream = session.stream(&run, &opts)?;
     let mut audio: Vec<i16> = Vec::with_capacity(RATE as usize * 60);
-    let mut early = EarlyWorker::new(ctx);
+    let mut early = EarlyWorker::with_engine(ctx, final_engine.clone());
     let fixes = crate::boost::PreviewFixes::load();
     let max_lag = preview_max_lag(ctx);
     let mut preview_paused = false;
@@ -622,9 +824,9 @@ fn process_capture(
                 (true, None) => instruction = Some((audio.len(), stream.text().committed.len())),
                 (false, Some((from, _))) => {
                     instruction = None;
-                    editor.apply(ctx, &mut audio, from);
+                    editor.apply(ctx, &mut audio, from, final_engine.clone());
                     // What follows the cut is a fresh dictation.
-                    early = EarlyWorker::new(ctx);
+                    early = EarlyWorker::with_engine(ctx, final_engine.clone());
                     preview_prefix.clear();
                     if stop.get().is_none() {
                         drop(stream);
@@ -703,8 +905,8 @@ fn process_capture(
     }
     // Released while still speaking the instruction: it ends here.
     if let Some((from, _)) = instruction {
-        editor.apply(ctx, &mut audio, from);
-        early = EarlyWorker::new(ctx);
+        editor.apply(ctx, &mut audio, from, final_engine.clone());
+        early = EarlyWorker::with_engine(ctx, final_engine);
     }
     // No `stream.finalize()`: its text would be unused, and it took up to
     // 640 ms of the release (2026-10-22). Dropping the stream resets it.
@@ -731,12 +933,18 @@ struct Editor {
 impl Editor {
     /// Cuts the dictation before `from` and the instruction after it off
     /// `audio`, and starts applying the instruction in the background.
-    fn apply(&mut self, ctx: &Ctx, audio: &mut Vec<i16>, from: usize) {
+    fn apply(
+        &mut self,
+        ctx: &Ctx,
+        audio: &mut Vec<i16>,
+        from: usize,
+        final_engine: Option<Arc<FinalEngine>>,
+    ) {
         let dictation = audio[..from].to_vec();
         let instruction: Vec<i16> = audio.drain(..).skip(from).collect();
         // Edits apply in order: this one starts from the previous result.
         let previous = self.wait();
-        let pass = FinalPass::new(ctx, "edit");
+        let pass = FinalPass::with_engine(ctx, "edit", final_engine);
         // In the background while you keep talking: waiting beats losing it.
         let corrector = crate::correct::Corrector::from_config(&ctx.cfg, &ctx.terms()).map(|c| crate::correct::Corrector {
             timeout: c.timeout.max(Duration::from_secs(8)),
@@ -870,10 +1078,15 @@ struct Done {
 }
 
 impl EarlyWorker {
+    #[cfg(test)]
     fn new(ctx: &Ctx) -> Self {
+        Self::with_engine(ctx, None)
+    }
+
+    fn with_engine(ctx: &Ctx, final_engine: Option<Arc<FinalEngine>>) -> Self {
         let on = ctx.c("DICTATE_EARLY", "1") == "1";
         Self {
-            pass: on.then(|| Arc::new(FinalPass::new(ctx, "early"))),
+            pass: on.then(|| Arc::new(FinalPass::with_engine(ctx, "early", final_engine))),
             incremental: ctx.c("DICTATE_INCREMENTAL", "1") == "1",
             correct: ctx.c("DICTATE_EARLY_CORRECT", "1") == "1",
             level: ctx.c("DICTATE_EARLY_LEVEL", "-30").parse().unwrap_or(-30.0),
@@ -1649,6 +1862,46 @@ mod tests {
         assert_eq!(ok.via, "groq");
 
         let fallback = request_correct(&c.paths, "hello", "Rust", &[], Duration::from_secs(2));
+        assert!(fallback.is_none());
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn request_transcribe_roundtrip_and_style_parse() {
+        assert_eq!(parse_transcript_style("clean"), TranscriptStyle::Clean);
+        assert_eq!(parse_transcript_style("VERBATIM"), TranscriptStyle::Verbatim);
+        assert_eq!(parse_transcript_style("default"), TranscriptStyle::Default);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let c = ctx_with(tmp.path(), "", 0, &[]);
+        assert!(request_transcribe(&c.paths, Path::new("/tmp/a.wav"), 0, "en", "clean").is_none());
+
+        let sock = socket_path(&c.paths);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&conn).read_line(&mut line).unwrap();
+                let payload = line.trim().strip_prefix("transcribe ").unwrap();
+                let req: TranscribeReq = serde_json::from_str(payload).unwrap();
+                assert_eq!(req.language, "en");
+                assert_eq!(req.style, "clean");
+                if idx == 0 {
+                    assert_eq!(req.from_sample, 1600);
+                    let reply = TranscribeReply { ok: Some("final text".into()), err: None };
+                    writeln!(conn, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+                } else {
+                    writeln!(conn, "error unknown request").unwrap();
+                }
+            }
+        });
+
+        let ok = request_transcribe(&c.paths, Path::new("/tmp/a.wav"), 1600, "en", "clean")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok, "final text");
+        let fallback = request_transcribe(&c.paths, Path::new("/tmp/a.wav"), 0, "en", "clean");
         assert!(fallback.is_none());
         server.join().unwrap();
     }

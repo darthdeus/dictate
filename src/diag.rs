@@ -154,10 +154,31 @@ pub fn cmd_doctor(ctx: &Ctx) -> i32 {
     } else {
         show(Level::Ok, "vad   disabled (enable with DICTATE_VAD=1 if needed)".into());
     }
+    if ctx.c("DICTATE_FINAL", "whisper") == "transcribe" {
+        let fm = ctx.final_model();
+        if Path::new(&fm).exists() {
+            show(Level::Ok, format!("final model {fm} (style={})", ctx.final_style()));
+        } else {
+            show(Level::Miss, format!("final model {fm}"));
+        }
+        match crate::daemon::request(&ctx.paths, "final-status").as_deref() {
+            Some(s) if s.starts_with("ok ") => {
+                show(Level::Ok, format!("final daemon resident: {}", s.trim_start_matches("ok ")));
+            }
+            Some("none") => {
+                show(Level::Warn, "final daemon has no resident final model — restart dictate-daemon".into());
+            }
+            _ => {
+                show(Level::Warn, "dictate-daemon not running — final pass will fall back to whisper".into());
+            }
+        }
+    }
     if ctx.engine() == Engine::Parakeet {
         show(Level::Ok, "server not used by parakeet engine".into());
     } else if server_up(&ctx.server()) {
         show(Level::Ok, format!("server {} (resident)", ctx.server()));
+    } else if ctx.c("DICTATE_FINAL", "whisper") == "transcribe" {
+        show(Level::Ok, format!("server {} not running (using resident transcribe final model)", ctx.server()));
     } else {
         show(Level::Warn, format!("server {} unreachable — falling back to whisper-cli", ctx.server()));
         println!("        start it with: dictate serve");
