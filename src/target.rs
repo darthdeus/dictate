@@ -2,7 +2,7 @@
 //!
 //! The ending goes after the text, so the input visibly waits for the next
 //! dictation instead of the next one having to guess:
-//! - In a paragraph app (`DICTATE_PARAGRAPH_APPS`, default `claude|codex`),
+//! - In a paragraph app (`DICTATE_PARAGRAPH_APPS`, default `claude|codex|agy`),
 //!   Ctrl+J twice: a new paragraph. Only these apps get it: in a shell
 //!   Ctrl+J is Enter. Elsewhere a space.
 //! - `stop --sentence`: the sentence ends, `". "` (just `" "` when the text
@@ -103,7 +103,7 @@ pub fn process_started(pid: u32) -> Option<String> {
     )
 }
 
-/// Resolve the Codex/Claude composer under one focused terminal window.
+/// Resolve the Codex/Claude/agy composer under one focused terminal window.
 pub fn draft_target(window_pid: u32) -> Option<DraftTarget> {
     let fields = client_fields(
         window_pid,
@@ -112,7 +112,7 @@ pub fn draft_target(window_pid: u32) -> Option<DraftTarget> {
     let [pane, pane_pid, app, tty] = fields.as_slice() else {
         return None;
     };
-    if !matches!(app.as_str(), "codex" | "claude") {
+    if !matches!(app.as_str(), "codex" | "claude" | "agy") {
         return None;
     }
     let pane_pid = pane_pid.parse().ok()?;
@@ -221,12 +221,13 @@ fn descendants(root: u32) -> Vec<u32> {
 mod tests {
     use super::*;
 
-    const APPS: &str = "claude|codex";
+    const APPS: &str = "claude|codex|agy";
 
     #[test]
     fn paragraph_only_in_paragraph_apps() {
         assert_eq!(plan(Some("claude"), Join::Paragraph, APPS), Ending::Paragraph);
         assert_eq!(plan(Some("codex"), Join::Paragraph, APPS), Ending::Paragraph);
+        assert_eq!(plan(Some("agy"), Join::Paragraph, APPS), Ending::Paragraph);
         assert_eq!(plan(Some("zsh"), Join::Paragraph, APPS), Ending::Space);
         assert_eq!(plan(None, Join::Paragraph, APPS), Ending::Space);
     }

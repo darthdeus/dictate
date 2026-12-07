@@ -35,12 +35,14 @@
 //! of what it recognizes.
 
 use anyhow::{Context, Result};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -108,22 +110,24 @@ fn stream_options_boosted(right: i32, boost: Option<f32>) -> StreamOptions {
 
 struct Recording {
     recorder: u32,
+    _reload_lock: std::fs::File,
     /// `Paths::pidfile`, holding the recorder's pid while recording: the
     /// polybar clock reads its age to show (and flag stuck) recordings.
     pidfile: PathBuf,
-    stop: Arc<AtomicBool>,
+    stop: Arc<OnceLock<Instant>>,
     wav: PathBuf,
     early_path: PathBuf,
     edit_base: PathBuf,
-    /// `edit-start` (true) and `edit-end` (false) requests, for the capture
-    /// thread to act on between chunks.
-    edits: Arc<std::sync::Mutex<Vec<bool>>>,
+    /// Timestamp edit requests so a lagging preview applies them to the
+    /// corresponding audio rather than whichever chunk it is processing.
+    edits: Arc<EditMarks>,
     thread: JoinHandle<(Session, Result<Captured>)>,
 }
 
 /// The clip after the last edit, the pause pass that covers it if one
 /// finished, and the edited text before it.
 type Captured = (Vec<i16>, Option<EarlyPass>, Option<String>);
+type EditMarks = Mutex<VecDeque<(Instant, bool)>>;
 
 /// `dictate daemon`: serve until killed. `load_ctx` is called per recording,
 /// so config edits apply to the next dictation without a restart.
@@ -184,7 +188,7 @@ pub fn run(load_ctx: &dyn Fn() -> Result<Ctx>) -> Result<()> {
             "edit-start" | "edit-end" => match &recording {
                 None => "idle".to_string(),
                 Some(r) => {
-                    r.edits.lock().unwrap().push(line.trim() == "edit-start");
+                    r.edits.lock().unwrap().push_back((Instant::now(), line.trim() == "edit-start"));
                     "ok".to_string()
                 }
             },
@@ -216,6 +220,10 @@ fn start(ctx: Ctx, session: Session) -> std::result::Result<Recording, (Session,
     if chan >= channels {
         return Err((session, anyhow::anyhow!("DICTATE_CHAN {chan} is not below DICTATE_CHANNELS {channels}")));
     }
+    let reload_lock = match crate::state::hold_reload_lock(&ctx.paths.rundir) {
+        Ok(lock) => lock,
+        Err(err) => return Err((session, err)),
+    };
     let mut cmd = Command::new("pw-record");
     let mic = ctx.mic();
     if mic != "auto" {
@@ -226,11 +234,12 @@ fn start(ctx: Ctx, session: Session) -> std::result::Result<Recording, (Session,
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(log_stdio(&ctx.log));
+    let recorder_started = Instant::now();
     let child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return Err((session, anyhow::anyhow!("cannot run pw-record: {e}"))),
     };
-    let stop = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(OnceLock::new());
     let recorder = child.id();
     let pidfile = ctx.paths.pidfile.clone();
     let _ = std::fs::write(&pidfile, recorder.to_string());
@@ -240,22 +249,23 @@ fn start(ctx: Ctx, session: Session) -> std::result::Result<Recording, (Session,
     let edit_base = edit_base_path(&ctx.paths);
     let _ = std::fs::remove_file(&edit_base);
     let flag = stop.clone();
-    let edits = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let edits = Arc::new(EditMarks::default());
     let marks = edits.clone();
     let thread = std::thread::spawn(move || {
         let mut session = session;
-        let res = capture(&ctx, &mut session, child, channels, chan, &flag, &marks);
+        let recorder = Recorder { child, started: recorder_started, channels, chan };
+        let res = capture(&ctx, &mut session, recorder, flag, &marks);
         if let Err(e) = &res {
             append_log(&ctx.log, &format!("dictate daemon: capture failed: {e:#}"));
         }
         (session, res)
     });
-    Ok(Recording { recorder, pidfile, stop, wav, early_path, edit_base, edits, thread })
+    Ok(Recording { recorder, _reload_lock: reload_lock, pidfile, stop, wav, early_path, edit_base, edits, thread })
 }
 
 fn stop(r: Recording) -> (Session, String) {
     // No more preview updates: the stop process takes over the overlay.
-    r.stop.store(true, Ordering::SeqCst);
+    let _ = r.stop.set(Instant::now());
     // SIGINT makes pw-record flush and exit; the reader then sees EOF.
     crate::state::send_int(r.recorder);
     let (session, res) = r.thread.join().expect("dictate daemon: capture thread panicked");
@@ -280,25 +290,159 @@ fn stop(r: Recording) -> (Session, String) {
 
 /// Ends a recording like `stop` but keeps nothing: no wav, no early pass.
 fn cancel(r: Recording) -> Session {
-    r.stop.store(true, Ordering::SeqCst);
+    let _ = r.stop.set(Instant::now());
     crate::state::send_int(r.recorder);
     let (session, _) = r.thread.join().expect("dictate daemon: capture thread panicked");
     let _ = std::fs::remove_file(&r.pidfile);
     session
 }
 
-/// Reads the recorder until EOF (stop) or `DICTATE_MAX_SECS`, feeding the
-/// model 160 ms at a time and publishing each change of the preview.
-fn capture(ctx: &Ctx, session: &mut Session, mut child: Child, channels: usize, chan: usize, stop: &AtomicBool,
-    marks: &std::sync::Mutex<Vec<bool>>) -> Result<Captured> {
-    let mut out = child.stdout.take().context("recorder has no stdout")?;
+struct Recorder {
+    child: Child,
+    started: Instant,
+    channels: usize,
+    chan: usize,
+}
+
+struct AudioChunk {
+    mono: Vec<i16>,
+    captured_at: Instant,
+}
+
+struct RecorderRead {
+    samples: usize,
+    first_chunk: Option<Instant>,
+    longest_read: Duration,
+    ended_at: Instant,
+}
+
+/// Drain the recorder independently of preview and edit work. The sample
+/// limit also bounds the memory queued when the preview falls behind.
+fn read_recorder(
+    mut out: impl Read,
+    channels: usize,
+    chan: usize,
+    max_samples: usize,
+    chunks: Sender<AudioChunk>,
+    mut level: Option<std::fs::File>,
+    stop: &OnceLock<Instant>,
+) -> std::io::Result<RecorderRead> {
     let frame = channels * 2;
-    let chunk_bytes = RATE as usize * CHUNK_MS / 1000 * frame;
-    let max_samples = ctx.max_secs() as usize * RATE as usize;
+    let mut buf = vec![0u8; RATE as usize * CHUNK_MS / 1000 * frame];
+    let mut samples = 0;
+    let mut longest_read = Duration::ZERO;
+    let mut first_chunk = None;
+    while samples < max_samples {
+        let wanted = buf.len().min((max_samples - samples).saturating_mul(frame));
+        let mut filled = 0;
+        let read_started = Instant::now();
+        while filled < wanted {
+            match out.read(&mut buf[filled..wanted]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        let captured_at = Instant::now();
+        longest_read = longest_read.max(captured_at - read_started);
+        let mono: Vec<i16> = buf[..filled].chunks_exact(frame)
+            .map(|f| i16::from_le_bytes([f[2 * chan], f[2 * chan + 1]]))
+            .collect();
+        if !mono.is_empty() {
+            if let Some(f) = level.as_mut().filter(|_| stop.get().is_none()) {
+                let bytes: Vec<u8> = mono.iter().flat_map(|s| s.to_le_bytes()).collect();
+                let _ = f.write_all(&bytes);
+            }
+            first_chunk.get_or_insert(captured_at);
+            samples += mono.len();
+            if chunks.send(AudioChunk { mono, captured_at }).is_err() {
+                break;
+            }
+        }
+        if filled < wanted {
+            break;
+        }
+    }
+    Ok(RecorderRead { samples, first_chunk, longest_read, ended_at: Instant::now() })
+}
+
+fn preview_max_lag(ctx: &Ctx) -> Duration {
+    let ms = ctx.c("DICTATE_PREVIEW_MAX_LAG_MS", "1000").parse::<u64>().unwrap_or(1000);
+    Duration::from_millis(ms)
+}
+
+/// True when preview queue lag exceeds `max_lag` and live streaming should
+/// pause so Nemotron stops contending with the GPU.
+fn should_pause_preview(
+    max_lag: Duration,
+    preview_paused: bool,
+    in_instruction: bool,
+    queue_wait: Duration,
+) -> bool {
+    max_lag > Duration::ZERO && !preview_paused && !in_instruction && queue_wait > max_lag
+}
+
+fn capture(
+    ctx: &Ctx,
+    session: &mut Session,
+    recorder: Recorder,
+    stop: Arc<OnceLock<Instant>>,
+    marks: &EditMarks,
+) -> Result<Captured> {
+    let Recorder { mut child, started: recorder_started, channels, chan } = recorder;
+    let out = child.stdout.take().context("recorder has no stdout")?;
+    let recorder_pid = child.id();
+    let max_samples = (ctx.max_secs() as usize).saturating_mul(RATE as usize);
     // Selected channel as mono PCM, tailed by the overlay's level meter.
     let level_path = ctx.paths.rundir.join("dictate-stream.pcm");
-    let mut level = std::fs::File::create(&level_path).ok();
-    let overlay = Publisher { ctx, level_path: &level_path, stop };
+    let level = std::fs::File::create(&level_path).ok();
+    let (sender, chunks) = mpsc::channel();
+    let reader_stop = stop.clone();
+    let reader = std::thread::spawn(move || {
+        let result = read_recorder(out, channels, chan, max_samples, sender, level, &reader_stop);
+        let _ = child.kill();
+        let _ = child.wait();
+        result
+    });
+    let captured = process_capture(ctx, session, chunks, &level_path, &stop, marks);
+    if captured.is_err() && !reader.is_finished() {
+        crate::state::send_int(recorder_pid);
+    }
+    let read = reader.join().expect("dictate daemon: recorder reader panicked");
+    let _ = std::fs::remove_file(&level_path);
+    let captured = captured?;
+    let read = read.context("reading recorder audio")?;
+    let stop_requested = stop.get().copied().filter(|requested| *requested <= read.ended_at);
+    let capture_window = stop_requested.unwrap_or(read.ended_at) - recorder_started;
+    let received_secs = read.samples as f64 / RATE as f64;
+    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+    append_log(&ctx.log, &format!(
+        "{} daemon: recorder window {:.3}s, PCM received {received_secs:.3}s before edits, first chunk {:.0} ms, longest read {:.0} ms, ended at {}",
+        crate::history::local_iso_now(), capture_window.as_secs_f64(),
+        read.first_chunk.map(|at| ms(at - recorder_started)).unwrap_or(-1.0), ms(read.longest_read),
+        if read.samples == max_samples {
+            "recording limit"
+        } else if stop_requested.is_some() {
+            "EOF after stop request"
+        } else {
+            "EOF before stop request"
+        },
+    ));
+    Ok(captured)
+}
+
+/// Build the final clip and feed the live preview from the queued samples.
+fn process_capture(
+    ctx: &Ctx,
+    session: &mut Session,
+    chunks: Receiver<AudioChunk>,
+    level_path: &Path,
+    stop: &OnceLock<Instant>,
+    marks: &EditMarks,
+) -> Result<Captured> {
+    let setup_started = Instant::now();
+    let overlay = Publisher { ctx, level_path, stop };
     overlay.show("", "");
 
     let (run, opts) = boosted_stream(ctx);
@@ -306,52 +450,29 @@ fn capture(ctx: &Ctx, session: &mut Session, mut child: Child, channels: usize, 
     let mut audio: Vec<i16> = Vec::with_capacity(RATE as usize * 60);
     let mut early = EarlyWorker::new(ctx);
     let fixes = crate::boost::PreviewFixes::load();
-    let mut buf = vec![0u8; chunk_bytes];
-    let mut eof = false;
-    // Stop latency breakdown: when the stop flag was first seen, and how
-    // much buffered audio was still fed to the model after it.
-    let mut stop_seen: Option<Instant> = None;
-    let mut fed_after_stop = 0usize;
+    let max_lag = preview_max_lag(ctx);
+    let mut preview_paused = false;
+    let mut kept_after_stop = 0usize;
+    let mut longest_processing = Duration::ZERO;
+    let mut longest_queue_wait = Duration::ZERO;
+    let mut slow_chunks = 0usize;
     let mut editor = Editor::default();
     // While an edit instruction is spoken: where it starts in `audio`, and
     // how much of the stream's committed text came before it.
     let mut instruction: Option<(usize, usize)> = None;
-    while !eof && audio.len() < max_samples {
-        if stop_seen.is_none() && stop.load(Ordering::SeqCst) {
-            stop_seen = Some(Instant::now());
-        }
-        let mut filled = 0;
-        while filled < buf.len() {
-            match out.read(&mut buf[filled..]) {
-                Ok(0) => {
-                    eof = true;
-                    break;
-                }
-                Ok(n) => filled += n,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        let mono: Vec<i16> = buf[..filled - filled % frame]
-            .chunks_exact(frame)
-            .map(|f| i16::from_le_bytes([f[2 * chan], f[2 * chan + 1]]))
-            .collect();
-        if mono.is_empty() {
-            continue;
-        }
-        if let Some(f) = level.as_mut() {
-            let bytes: Vec<u8> = mono.iter().flat_map(|s| s.to_le_bytes()).collect();
-            let _ = f.write_all(&bytes);
-        }
+    let setup_time = setup_started.elapsed();
+    for AudioChunk { mono, captured_at } in chunks {
+        let processing_started = Instant::now();
+        let queue_wait = processing_started.saturating_duration_since(captured_at);
+        longest_queue_wait = longest_queue_wait.max(queue_wait);
         audio.extend_from_slice(&mono);
-        // After stop the preview is gone and the text comes from the final
-        // pass: buffered audio only needs keeping, not recognizing.
-        if stop_seen.is_some() {
-            fed_after_stop += mono.len();
-            continue;
-        }
         let mut redraw = false;
-        for start in std::mem::take(&mut *marks.lock().unwrap()) {
+        let ready_marks = {
+            let mut marks = marks.lock().unwrap();
+            let ready = marks.iter().take_while(|(at, _)| *at <= captured_at).count();
+            marks.drain(..ready).collect::<Vec<_>>()
+        };
+        for (_, start) in ready_marks {
             match (start, instruction) {
                 (true, None) => instruction = Some((audio.len(), stream.text().committed.len())),
                 (false, Some((from, _))) => {
@@ -359,20 +480,40 @@ fn capture(ctx: &Ctx, session: &mut Session, mut child: Child, channels: usize, 
                     editor.apply(ctx, &mut audio, from);
                     // What follows the cut is a fresh dictation.
                     early = EarlyWorker::new(ctx);
-                    drop(stream);
-                    stream = session.stream(&run, &opts)?;
+                    if stop.get().is_none() {
+                        drop(stream);
+                        stream = session.stream(&run, &opts)?;
+                    }
                 }
                 _ => {}
             }
             redraw = true;
         }
+        // On release, keep the queued audio and let the final pass recognize
+        // it. Any edit markers already in the queue still apply.
+        if stop.get().is_some() {
+            kept_after_stop += mono.len();
+            if instruction.is_none() {
+                early.observe_speech(&audio);
+            }
+            continue;
+        }
         redraw |= editor.poll();
+        if should_pause_preview(max_lag, preview_paused, instruction.is_some(), queue_wait) {
+            preview_paused = true;
+            redraw = true;
+        }
         let t = stream.text();
         // The instruction is not dictation: pause passes skip it.
         let early_changed = instruction.is_none() && early.heard(&audio, &t.committed, &t.tentative);
-        let pcm: Vec<f32> = mono.iter().map(|&s| s as f32 / 32768.0).collect();
-        let update = stream.feed(&pcm)?;
-        if update.committed_changed || update.tentative_changed || early_changed || redraw {
+        let stream_changed = if preview_paused {
+            false
+        } else {
+            let pcm: Vec<f32> = mono.iter().map(|&s| s as f32 / 32768.0).collect();
+            let update = stream.feed(&pcm)?;
+            update.committed_changed || update.tentative_changed
+        };
+        if stream_changed || early_changed || redraw {
             let t = stream.text();
             match instruction {
                 Some((_, before)) => {
@@ -382,31 +523,37 @@ fn capture(ctx: &Ctx, session: &mut Session, mut child: Child, channels: usize, 
                 None => {
                     let (committed, tentative) = early.preview(&t.committed, &t.tentative);
                     let committed = crate::segment::join(&editor.text(), &fixes.apply(&committed));
-                    let label = if editor.pending() { "Applying edit" } else { "Listening" };
+                    let label = if editor.pending() {
+                        "Applying edit"
+                    } else if preview_paused {
+                        "Listening (preview paused)"
+                    } else {
+                        "Listening"
+                    };
                     overlay.show_as(label, &committed, &fixes.apply(&tentative));
                 }
             }
         }
+        let processing = processing_started.elapsed();
+        longest_processing = longest_processing.max(processing);
+        slow_chunks += usize::from(processing > Duration::from_millis(CHUNK_MS as u64));
     }
     // Released while still speaking the instruction: it ends here.
     if let Some((from, _)) = instruction {
         editor.apply(ctx, &mut audio, from);
         early = EarlyWorker::new(ctx);
     }
-    let eof_at = Instant::now();
-    let _ = child.kill();
-    let _ = child.wait();
     // No `stream.finalize()`: its text would be unused, and it took up to
     // 640 ms of the release (2026-10-22). Dropping the stream resets it.
     drop(stream);
-    drop(level);
-    let _ = std::fs::remove_file(&level_path);
     let t = Instant::now();
     let early = early.finish(&ctx.log, &audio);
     let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
-    append_log(&ctx.log, &format!("{} daemon: {:.1}s captured; stop: eof +{:.0} ms ({:.0} ms audio kept after stop), early finish {:.0} ms",
-        crate::history::local_iso_now(), audio.len() as f64 / RATE as f64,
-        stop_seen.map(|s| ms(eof_at - s)).unwrap_or(-1.0), fed_after_stop as f64 * 1000.0 / RATE as f64, ms(t.elapsed())));
+    append_log(&ctx.log, &format!(
+        "{} daemon: {:.1}s captured; preview setup {:.0} ms, longest queue wait {:.0} ms, longest processing {:.0} ms ({slow_chunks} chunks over {CHUNK_MS} ms), preview paused {preview_paused}, {:.0} ms of audio drained after stop, early finish {:.0} ms",
+        crate::history::local_iso_now(), audio.len() as f64 / RATE as f64, ms(setup_time),
+        ms(longest_queue_wait), ms(longest_processing), kept_after_stop as f64 * 1000.0 / RATE as f64, ms(t.elapsed()),
+    ));
     Ok((audio, early, editor.finish(&ctx.log)))
 }
 
@@ -520,6 +667,7 @@ pub fn edit_base_path(paths: &Paths) -> PathBuf {
 struct EarlyWorker {
     pass: Option<Arc<FinalPass>>,
     incremental: bool,
+    correct: bool,
     /// A chunk whose peak is at or above this (dBFS) is speech.
     level: f32,
     pause_samples: usize,
@@ -564,6 +712,7 @@ impl EarlyWorker {
         Self {
             pass: on.then(|| Arc::new(FinalPass::new(ctx, "early"))),
             incremental: ctx.c("DICTATE_INCREMENTAL", "1") == "1",
+            correct: ctx.c("DICTATE_EARLY_CORRECT", "1") == "1",
             level: ctx.c("DICTATE_EARLY_LEVEL", "-30").parse().unwrap_or(-30.0),
             pause_samples: ctx.c("DICTATE_EARLY_PAUSE_MS", "500").parse::<usize>().unwrap_or(500) * RATE as usize / 1000,
             min_segment: ctx.min_segment(),
@@ -581,14 +730,23 @@ impl EarlyWorker {
         self.done.as_ref().map_or(0, |d| d.len)
     }
 
+    /// Track speech even when the preview is skipped, so a saved early pass
+    /// cannot hide queued speech from the final recognizer.
+    fn observe_speech(&mut self, audio: &[i16]) -> bool {
+        let tail = &audio[audio.len().saturating_sub(crate::segment::CHUNK)..];
+        let is_speech = self.pass.is_some() && !tail.is_empty() && wav::peak_db(tail) >= self.level;
+        if is_speech {
+            self.spoke = true;
+            self.speech_end.store(audio.len(), Ordering::SeqCst);
+        }
+        is_speech
+    }
+
     /// Called after each chunk is appended to `audio`, with the live text so
     /// far; true when a pass just finished (the preview changes).
     fn heard(&mut self, audio: &[i16], committed: &str, tentative: &str) -> bool {
         let Some(pass) = self.pass.clone() else { return false };
-        let tail = &audio[audio.len().saturating_sub(crate::segment::CHUNK)..];
-        if wav::peak_db(tail) >= self.level {
-            self.spoke = true;
-            self.speech_end.store(audio.len(), Ordering::SeqCst);
+        if self.observe_speech(audio) {
             return self.collect();
         }
         let finished = self.collect();
@@ -603,6 +761,7 @@ impl EarlyWorker {
         }
         let words = committed.split_whitespace().count() + tentative.split_whitespace().count();
         let speech = self.speech_end.clone();
+        let correct = self.correct;
         let len = if self.incremental { crate::segment::cut_in_pause(audio, speech_end) } else { audio.len() };
         let thread = if self.incremental {
             self.tried_at = speech_end;
@@ -614,7 +773,7 @@ impl EarlyWorker {
                 let raw = crate::segment::join(&prev.raw, &segment);
                 let clean = crate::text::clean_whisper_text(&raw);
                 let (corrected, corrected_by) =
-                    if clean.is_empty() || speech.load(Ordering::SeqCst) > len {
+                    if !correct || clean.is_empty() || speech.load(Ordering::SeqCst) > len {
                         (None, None)
                     } else {
                         pass.correct(&clean)
@@ -645,7 +804,7 @@ impl EarlyWorker {
                 let raw = pass.whisper(&samples).ok()?;
                 let clean = crate::text::clean_whisper_text(&raw);
                 let (corrected, corrected_by) =
-                    if clean.is_empty() || speech.load(Ordering::SeqCst) > len {
+                    if !correct || clean.is_empty() || speech.load(Ordering::SeqCst) > len {
                         (None, None)
                     } else {
                         pass.correct(&clean)
@@ -763,7 +922,7 @@ impl EarlyWorker {
 struct Publisher<'a> {
     ctx: &'a Ctx,
     level_path: &'a Path,
-    stop: &'a AtomicBool,
+    stop: &'a OnceLock<Instant>,
 }
 
 impl Publisher<'_> {
@@ -772,7 +931,7 @@ impl Publisher<'_> {
     }
 
     fn show_as(&self, label: &str, committed: &str, tentative: &str) {
-        if self.stop.load(Ordering::SeqCst) {
+        if self.stop.get().is_some() {
             return;
         }
         let max = self.ctx.max_secs() as f64;
@@ -808,7 +967,83 @@ fn log_stdio(log: &Path) -> Stdio {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
+
+    #[test]
+    fn recorder_drains_the_pipe_without_a_preview_consumer() {
+        let (input, mut writer) = UnixStream::pair().unwrap();
+        writer.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        let (sender, chunks) = mpsc::channel();
+        let samples = 1_000_123;
+        let stop = OnceLock::new();
+        let reader = std::thread::spawn(move || read_recorder(input, 2, 1, samples + 1, sender, None, &stop));
+
+        // Larger than the socket buffer, with an incomplete final frame.
+        // The preview takes nothing off the queue until the recorder reaches EOF.
+        let mut interleaved = [1u8, 0, 2, 0].repeat(samples);
+        interleaved.push(7);
+        writer.write_all(&interleaved).unwrap();
+        drop(writer);
+
+        assert_eq!(reader.join().unwrap().unwrap().samples, samples);
+        let queued: Vec<i16> = chunks.into_iter().flat_map(|chunk| chunk.mono).collect();
+        assert_eq!(queued, vec![2; samples]);
+    }
+
+    #[test]
+    fn recorder_caps_the_queued_audio_at_the_sample_limit() {
+        let input = [2u8, 0].repeat(5);
+        let (sender, chunks) = mpsc::channel();
+        let stop = OnceLock::new();
+        let read = read_recorder(input.as_slice(), 1, 0, 3, sender, None, &stop).unwrap();
+        assert_eq!(read.samples, 3);
+        assert_eq!(chunks.into_iter().next().unwrap().mono, vec![2; 3]);
+    }
+
+    #[test]
+    fn recorder_writes_level_meter_until_stop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = [1u8, 0, 2, 0].repeat(4);
+
+        let live_path = tmp.path().join("live.pcm");
+        let live_file = std::fs::File::create(&live_path).unwrap();
+        let (sender, chunks) = mpsc::channel();
+        let stop = OnceLock::new();
+        let read = read_recorder(input.as_slice(), 2, 1, 4, sender, Some(live_file), &stop).unwrap();
+        assert_eq!(read.samples, 4);
+        assert_eq!(chunks.into_iter().flat_map(|c| c.mono).collect::<Vec<_>>(), vec![2; 4]);
+        assert_eq!(std::fs::read(&live_path).unwrap(), [2u8, 0].repeat(4));
+
+        let stopped_path = tmp.path().join("stopped.pcm");
+        let stopped_file = std::fs::File::create(&stopped_path).unwrap();
+        let (sender, chunks) = mpsc::channel();
+        let _ = stop.set(Instant::now());
+        let read = read_recorder(input.as_slice(), 2, 1, 4, sender, Some(stopped_file), &stop).unwrap();
+        assert_eq!(read.samples, 4);
+        assert_eq!(chunks.into_iter().flat_map(|c| c.mono).collect::<Vec<_>>(), vec![2; 4]);
+        assert!(std::fs::read(&stopped_path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn preview_backoff_respects_threshold_disable_and_state() {
+        let max_lag = Duration::from_millis(1000);
+        assert!(!should_pause_preview(Duration::ZERO, false, false, Duration::from_secs(10)));
+        assert!(!should_pause_preview(max_lag, false, false, Duration::from_millis(999)));
+        assert!(!should_pause_preview(max_lag, false, false, Duration::from_millis(1000)));
+        assert!(should_pause_preview(max_lag, false, false, Duration::from_millis(1001)));
+        assert!(!should_pause_preview(max_lag, true, false, Duration::from_secs(5)));
+        assert!(!should_pause_preview(max_lag, false, true, Duration::from_secs(5)));
+
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(preview_max_lag(&ctx(tmp.path(), "", 0)), Duration::from_millis(1000));
+        assert_eq!(
+            preview_max_lag(&ctx_with(tmp.path(), "", 0, &[("DICTATE_PREVIEW_MAX_LAG_MS", "0")])),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            preview_max_lag(&ctx_with(tmp.path(), "", 0, &[("DICTATE_PREVIEW_MAX_LAG_MS", "2500")])),
+            Duration::from_millis(2500),
+        );
+    }
 
     /// Per request: samples received and the prompt.
     type Seen = Arc<Mutex<Vec<(usize, String)>>>;
@@ -863,13 +1098,15 @@ mod tests {
         (url, seen)
     }
 
-    fn ctx(dir: &Path, server: &str, min_ms: u32) -> Ctx {
-        let mut env = crate::config::Env::with_vars([
+    fn ctx_with(dir: &Path, server: &str, min_ms: u32, extra: &[(&str, &str)]) -> Ctx {
+        let mut vars = vec![
             ("DICTATE_SERVER".into(), server.into()),
             ("DICTATE_PROMPT".into(), "Glossary.".into()),
             ("DICTATE_SEGMENT_MIN_MS".into(), min_ms.to_string()),
             ("DICTATE_MODEL".into(), dir.join("no-model.bin").to_string_lossy().into_owned()),
-        ]);
+        ];
+        vars.extend(extra.iter().map(|(k, v)| ((*k).into(), (*v).into())));
+        let mut env = crate::config::Env::with_vars(vars);
         env.xdg_config_home = Some(dir.to_string_lossy().into_owned());
         env.home = Some(dir.to_string_lossy().into_owned());
         let cfg = crate::config::load_from_env(&env).unwrap();
@@ -880,6 +1117,55 @@ mod tests {
             release_timing: p("rt"), preview_timing: p("pt"), preview_pidfile: p("pp"), modefile: p("m"),
         };
         Ctx::new(cfg, paths, false).unwrap()
+    }
+
+    fn ctx(dir: &Path, server: &str, min_ms: u32) -> Ctx {
+        ctx_with(dir, server, min_ms, &[])
+    }
+
+    fn fake_corrector() -> (String, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let count = hits.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut c) = conn else { continue };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let head_end = loop {
+                    let n = c.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break None;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break Some(i + 4);
+                    }
+                };
+                let Some(head_end) = head_end else { continue };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_lowercase();
+                let len: usize = head.lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                while buf.len() < head_end + len {
+                    let n = c.read(&mut chunk).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                count.fetch_add(1, Ordering::SeqCst);
+                let reply = r#"{"choices":[{"message":{"content":"{\"fixes\":[]}"}}]}"#;
+                let _ = write!(
+                    c,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            }
+        });
+        (url, hits)
     }
 
     fn tone(secs: f64) -> Vec<i16> {
@@ -947,6 +1233,26 @@ mod tests {
         assert_eq!((e.segments, e.raw.as_str()), (2, "s0 s1"));
         let sent: usize = seen.lock().unwrap().iter().map(|s| s.0).sum();
         assert!(sent < audio.len() && sent > audio.len() - RATE as usize, "{sent}");
+    }
+
+    #[test]
+    fn queued_speech_after_stop_is_left_for_final_recognition() {
+        let _guard = crate::FAKE_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let (url, _) = fake_server(0);
+        let ctx = ctx(tmp.path(), &url, 0);
+        let mut audio = tone(1.0);
+        audio.extend(quiet(1.0));
+        let mut worker = EarlyWorker::new(&ctx);
+        feed(&mut worker, &audio, 0, true);
+        let cut = worker.cut();
+        assert!(cut > 0);
+
+        audio.extend(tone(0.16));
+        assert!(worker.observe_speech(&audio));
+        let pass = worker.finish(&ctx.log, &audio).unwrap();
+        assert_eq!(pass.until, Some(cut));
+        assert!(cut < audio.len());
     }
 
     #[test]
@@ -1022,5 +1328,64 @@ mod tests {
         let mut w = EarlyWorker::new(&ctx);
         feed(&mut w, &audio, 0, true);
         assert!(w.finish(&ctx.log, &audio).is_none(), "no segment: stop recognizes the whole clip");
+    }
+
+    #[test]
+    fn early_correct_zero_skips_llm_during_pause_passes() {
+        let _guard = crate::FAKE_EXEC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = tempfile::tempdir().unwrap();
+        let (whisper_url, _) = fake_server(0);
+        let (correct_url, hits) = fake_corrector();
+        let mut audio = tone(1.0);
+        audio.extend(quiet(1.0));
+
+        // Incremental mode with DICTATE_EARLY_CORRECT=0: Whisper runs, LLM does not.
+        let c = ctx_with(tmp.path(), &whisper_url, 0, &[
+            ("DICTATE_CORRECT", "1"),
+            ("DICTATE_CORRECT_URL", &correct_url),
+            ("DICTATE_CORRECT_KEY", "PATH"),
+            ("DICTATE_CORRECT_FALLBACK", "0"),
+            ("DICTATE_EARLY_CORRECT", "0"),
+        ]);
+        let mut w = EarlyWorker::new(&c);
+        feed(&mut w, &audio, 0, true);
+        assert_eq!(w.preview("", ""), ("s0".to_string(), String::new()));
+        let e = w.finish(&c.log, &audio).unwrap();
+        assert_eq!((e.raw.as_str(), e.clean.as_str(), e.segments), ("s0", "s0", 1));
+        assert!(e.corrected.is_none());
+        assert!(e.corrected_by.is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Whole mode with DICTATE_EARLY_CORRECT=0: Whisper runs, LLM does not.
+        let c = ctx_with(tmp.path(), &whisper_url, 0, &[
+            ("DICTATE_CORRECT", "1"),
+            ("DICTATE_CORRECT_URL", &correct_url),
+            ("DICTATE_CORRECT_KEY", "PATH"),
+            ("DICTATE_CORRECT_FALLBACK", "0"),
+            ("DICTATE_INCREMENTAL", "0"),
+            ("DICTATE_EARLY_CORRECT", "0"),
+        ]);
+        let mut w = EarlyWorker::new(&c);
+        feed(&mut w, &audio, 0, true);
+        assert_eq!(w.preview("", ""), ("s1".to_string(), String::new()));
+        let e = w.finish(&c.log, &audio).unwrap();
+        assert_eq!((e.raw.as_str(), e.clean.as_str()), ("s1", "s1"));
+        assert!(e.corrected.is_none());
+        assert!(e.corrected_by.is_none());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Default (DICTATE_EARLY_CORRECT=1): LLM correction runs during the pause pass.
+        let c = ctx_with(tmp.path(), &whisper_url, 0, &[
+            ("DICTATE_CORRECT", "1"),
+            ("DICTATE_CORRECT_URL", &correct_url),
+            ("DICTATE_CORRECT_KEY", "PATH"),
+            ("DICTATE_CORRECT_FALLBACK", "0"),
+        ]);
+        let mut w = EarlyWorker::new(&c);
+        feed(&mut w, &audio, 0, true);
+        let e = w.finish(&c.log, &audio).unwrap();
+        assert_eq!(e.corrected.as_deref(), Some("s2"));
+        assert_eq!(e.corrected_by.as_deref(), Some("correct"));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

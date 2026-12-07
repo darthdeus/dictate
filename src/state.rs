@@ -4,11 +4,23 @@
 //! handling. Improvement over bash: `claim()` uses atomic `O_CREAT|O_EXCL`
 //! creation so two concurrent `start` calls (key autorepeat, `toggle`)
 //! cannot both win; stale pidfiles (dead pid) are reaped and retried once.
-//! Full `flock(2)` around the whole start/stop critical section is phase 2
-//! (needs a lock crate or raw `libc`; std alone has no `flock`).
 
 use anyhow::{Context, Result};
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+
+/// Dictation work holds this shared lease. The user-service reloader takes
+/// the same file exclusively before restarting the services. Closing the
+/// file also releases the lease if a process crashes.
+pub(crate) fn hold_reload_lock(rundir: &Path) -> Result<File> {
+    let path = rundir.join("dictate-reload.lock");
+    let file = OpenOptions::new().read(true).write(true).create(true)
+        .truncate(false).mode(0o600).open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    file.lock_shared().with_context(|| format!("locking {}", path.display()))?;
+    Ok(file)
+}
 
 #[derive(Clone, Debug)]
 pub struct RecordingState {
@@ -205,9 +217,88 @@ pub fn stray_recorder_pids(uid: &str, pattern: &str) -> Vec<u32> {
         .collect()
 }
 
+/// True when a `/proc/<pid>/cmdline` byte slice represents a `dictate hotkey` process.
+pub fn is_hotkey_cmdline(cmdline: &[u8]) -> bool {
+    let mut trimmed = cmdline;
+    while let Some(rest) = trimmed.strip_suffix(&[0]) {
+        trimmed = rest;
+    }
+    let mut args = trimmed.split(|&b| b == 0);
+    let Some(prog) = args.next().and_then(|b| std::str::from_utf8(b).ok()) else {
+        return false;
+    };
+    let Some(subcmd) = args.next().and_then(|b| std::str::from_utf8(b).ok()) else {
+        return false;
+    };
+    if args.next().is_some() {
+        return false;
+    }
+    Path::new(prog).file_name().and_then(|n| n.to_str()) == Some("dictate") && subcmd == "hotkey"
+}
+
+/// Filter `(pid, cmdline)` pairs to sorted PIDs running `dictate hotkey`.
+pub fn filter_hotkey_listener_pids<'a>(
+    procs: impl IntoIterator<Item = (u32, &'a [u8])>,
+) -> Vec<u32> {
+    let mut pids: Vec<u32> = procs
+        .into_iter()
+        .filter_map(|(pid, cmdline)| is_hotkey_cmdline(cmdline).then_some(pid))
+        .collect();
+    pids.sort_unstable();
+    pids
+}
+
+/// Pids of `dictate hotkey` listeners owned by `uid`, scanned from `/proc`.
+/// Empty vec when none (or on non-Unix) — never an error.
+pub fn hotkey_listener_pids(uid: &str) -> Vec<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(target_uid) = uid.trim().parse::<u32>() else {
+            return vec![];
+        };
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return vec![];
+        };
+        let procs: Vec<(u32, Vec<u8>)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let pid = entry.file_name().to_str()?.parse::<u32>().ok()?;
+                let path = entry.path();
+                if std::fs::metadata(&path).ok()?.uid() != target_uid {
+                    return None;
+                }
+                let cmdline = std::fs::read(path.join("cmdline")).ok()?;
+                Some((pid, cmdline))
+            })
+            .collect();
+        filter_hotkey_listener_pids(procs.iter().map(|(pid, cmd)| (*pid, cmd.as_slice())))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = uid;
+        vec![]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reload_waits_for_capture_and_release() {
+        let run = tempfile::tempdir().unwrap();
+        let capture = hold_reload_lock(run.path()).unwrap();
+        let stop = hold_reload_lock(run.path()).unwrap();
+        let reload = File::options().write(true)
+            .open(run.path().join("dictate-reload.lock")).unwrap();
+
+        assert!(reload.try_lock().is_err());
+        drop(capture);
+        assert!(reload.try_lock().is_err());
+        drop(stop);
+        reload.try_lock().unwrap();
+    }
 
     fn state_in(tmp: &Path) -> RecordingState {
         RecordingState {
@@ -275,5 +366,35 @@ mod tests {
     fn no_strays_in_clean_env() {
         let pids = stray_recorder_pids("4294967295", "definitely-not-dictate-xyz");
         assert!(pids.is_empty());
+    }
+
+    #[test]
+    fn hotkey_cmdline_matching() {
+        assert!(is_hotkey_cmdline(b"dictate\0hotkey\0"));
+        assert!(is_hotkey_cmdline(b"dictate\0hotkey"));
+        assert!(is_hotkey_cmdline(b"/home/user/.local/bin/dictate\0hotkey\0"));
+        assert!(is_hotkey_cmdline(b"/nix/store/abc-dictate/bin/dictate\0hotkey\0"));
+
+        assert!(!is_hotkey_cmdline(b""));
+        assert!(!is_hotkey_cmdline(b"\0"));
+        assert!(!is_hotkey_cmdline(b"dictate\0"));
+        assert!(!is_hotkey_cmdline(b"dictate\0doctor\0"));
+        assert!(!is_hotkey_cmdline(b"dictate\0hotkey\0extra\0"));
+        assert!(!is_hotkey_cmdline(b"/usr/bin/my-dictate\0hotkey\0"));
+        assert!(!is_hotkey_cmdline(b"sh\0-c\0dictate hotkey\0"));
+        assert!(!is_hotkey_cmdline(b"rg\0dictate hotkey\0"));
+    }
+
+    #[test]
+    fn filter_hotkey_listeners_returns_sorted_matching_pids() {
+        let procs: Vec<(u32, &[u8])> = vec![
+            (300, b"/usr/local/bin/dictate\0hotkey\0"),
+            (100, b"dictate\0doctor\0"),
+            (200, b"dictate\0hotkey\0"),
+            (250, b"sh\0-c\0dictate hotkey\0"),
+        ];
+        assert_eq!(filter_hotkey_listener_pids(procs), vec![200, 300]);
+        assert!(hotkey_listener_pids("4294967295").is_empty());
+        assert!(hotkey_listener_pids("not-a-uid").is_empty());
     }
 }

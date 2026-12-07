@@ -25,7 +25,7 @@ pub fn known_keys() -> HashSet<&'static str> {
         "DICTATE_CORRECT_KEY",
         "DICTATE_CORRECT_MODEL",
         "DICTATE_CORRECT_TIMEOUT",
-        "DICTATE_CORRECT_URL", "DICTATE_EARLY", "DICTATE_ELEVENLABS_MODEL", "DICTATE_ELEVENLABS_TIMEOUT", "DICTATE_FINAL", "DICTATE_SHADOW", "DICTATE_SHADOW_MAX_MIN", "DICTATE_PRICE_ELEVENLABS_HOUR", "DICTATE_PRICE_GROQ_IN", "DICTATE_PRICE_GROQ_OUT", "DICTATE_EARLY_LEVEL", "DICTATE_EARLY_PAUSE_MS", "DICTATE_INCREMENTAL", "DICTATE_SEGMENT_MIN_MS",
+        "DICTATE_CORRECT_URL", "DICTATE_EARLY", "DICTATE_EARLY_CORRECT", "DICTATE_ELEVENLABS_MODEL", "DICTATE_ELEVENLABS_TIMEOUT", "DICTATE_FINAL", "DICTATE_SHADOW", "DICTATE_SHADOW_MAX_MIN", "DICTATE_PRICE_ELEVENLABS_HOUR", "DICTATE_PRICE_GROQ_IN", "DICTATE_PRICE_GROQ_OUT", "DICTATE_EARLY_LEVEL", "DICTATE_EARLY_PAUSE_MS", "DICTATE_INCREMENTAL", "DICTATE_SEGMENT_MIN_MS",
         "DICTATE_DIR",
         "DICTATE_ENGINE",
         "DICTATE_FILTER",
@@ -69,6 +69,7 @@ pub fn known_keys() -> HashSet<&'static str> {
         "DICTATE_PASTE_SETTLE",
         "DICTATE_PROMPT",
         "DICTATE_PREVIEW_BOOST",
+        "DICTATE_PREVIEW_MAX_LAG_MS",
         "DICTATE_PREVIEW_STOP",
         "DICTATE_PREVIEW_TERMS",
         "DICTATE_PW",
@@ -411,5 +412,24 @@ mod tests {
         std::fs::write(&path, "DICTATE_PROMPT = \"secret-unclosed\n").unwrap();
         let err = read_config_file(&path).unwrap_err();
         assert!(!err.to_string().contains("secret-unclosed"), "{err}");
+    }
+
+    #[test]
+    fn accepts_preview_lag_and_early_correct_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("c.toml");
+        std::fs::write(
+            &path,
+            "DICTATE_PREVIEW_MAX_LAG_MS = 1000\nDICTATE_EARLY_CORRECT = false\n",
+        )
+        .unwrap();
+        let cfg = load_from_env(&env_with_tmp(
+            tmp.path(),
+            [],
+            Some(path.to_str().unwrap()),
+        ))
+        .unwrap();
+        assert_eq!(cfg.get("DICTATE_PREVIEW_MAX_LAG_MS"), Some("1000"));
+        assert_eq!(cfg.get("DICTATE_EARLY_CORRECT"), Some("0"));
     }
 }

@@ -1,8 +1,8 @@
 //! Optional LLM correction of the final transcript (`DICTATE_CORRECT=1`): an
 //! OpenAI-compatible chat model (default Qwen on Groq) fixes misheard words,
 //! glossary spelling and punctuation. The transcript is data, never
-//! instructions, and an answer that changes more than 30% of the words is
-//! rejected so the whisper text is kept.
+//! instructions, and an answer that changes more than one word and more than
+//! 30% of the words is rejected so the whisper text is kept.
 //!
 //! The model answers with its fixes only (`{"fixes": [{"from", "to"}]}`),
 //! which are applied here: as accurate as a full rewrite in the 2026-10-21
@@ -347,7 +347,8 @@ impl Corrector {
         let out = apply_fixes(text, out)?;
         let before = words(text);
         let changed = edit_distance(&before, &words(&out));
-        if out.is_empty() || changed as f64 > MAX_CHANGE * before.len().max(1) as f64 {
+        // Always allow a single-word fix so 1-3 word utterances can be corrected.
+        if out.is_empty() || (changed > 1 && changed as f64 > MAX_CHANGE * before.len().max(1) as f64) {
             bail!("rejected: changed {changed} of {} words", before.len());
         }
         Ok(out)
@@ -711,5 +712,58 @@ mod tests {
             .unwrap(),
             "DeepSeek"
         );
+    }
+
+    fn dummy_corrector() -> Corrector {
+        Corrector {
+            endpoints: vec![],
+            timeout: Duration::from_secs(5),
+            system: String::new(),
+            terms: String::new(),
+            meter: None,
+            skip_file: None,
+        }
+    }
+
+    fn resp_fixes(fixes_json: &str) -> serde_json::Value {
+        serde_json::json!({
+            "choices": [{"message": {"content": fixes_json}}]
+        })
+    }
+
+    #[test]
+    fn short_utterance_allows_single_word_fix() {
+        let c = dummy_corrector();
+        assert_eq!(
+            c.finish("calling", resp_fixes(r#"{"fixes":[{"from":"calling","to":"culling"}]}"#))
+                .unwrap(),
+            "culling"
+        );
+        assert_eq!(
+            c.finish("fix calling", resp_fixes(r#"{"fixes":[{"from":"calling","to":"culling"}]}"#))
+                .unwrap(),
+            "fix culling"
+        );
+    }
+
+    #[test]
+    fn short_utterance_rejects_multi_word_rewrite_and_empty() {
+        let c = dummy_corrector();
+        let err = c
+            .finish(
+                "hello world",
+                resp_fixes(r#"{"fixes":[{"from":"hello world","to":"goodbye everyone"}]}"#),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("rejected: changed 2 of 2 words"), "{err}");
+        assert!(c
+            .finish(
+                "one two three four",
+                resp_fixes(r#"{"fixes":[{"from":"one two","to":"alpha beta"}]}"#),
+            )
+            .is_err());
+        assert!(c
+            .finish("hello", resp_fixes(r#"{"fixes":[{"from":"hello","to":""}]}"#))
+            .is_err());
     }
 }

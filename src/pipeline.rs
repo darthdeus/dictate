@@ -357,6 +357,7 @@ pub fn reap_recorders() {
 
 /// `dictate start [llm]`. Idempotent: second call while recording is a no-op.
 pub fn cmd_start(ctx: &Ctx, llm_mode: bool) -> Result<()> {
+    let _reload_lock = state::hold_reload_lock(&ctx.paths.rundir)?;
     let _ = std::fs::remove_file(cancelled_path(&ctx.paths));
     ctx.state.write_mode(if llm_mode { "llm" } else { "fast" })?;
     // A running daemon owns capture and the streaming preview; it publishes
@@ -551,6 +552,7 @@ fn cancelled_path(paths: &Paths) -> PathBuf {
 
 /// `dictate cancel`: end the recording and discard it.
 pub fn cmd_cancel(ctx: &Ctx) -> Result<()> {
+    let _reload_lock = state::hold_reload_lock(&ctx.paths.rundir)?;
     let cancelled = match daemon::request(&ctx.paths, "cancel").as_deref() {
         Some("ok") => true,
         _ if ctx.paths.pidfile.exists() => {
@@ -576,6 +578,7 @@ pub fn cmd_cancel(ctx: &Ctx) -> Result<()> {
 /// `dictate stop`: transcribe + deliver. Soft failures notify + Ok(());
 /// hard transcription failure returns Err (bash `return 1`).
 pub fn cmd_stop(ctx: &Ctx) -> Result<()> {
+    let _reload_lock = state::hold_reload_lock(&ctx.paths.rundir)?;
     let _ = std::fs::write(&ctx.paths.release_timing, "event\ttimestamp\n");
     ctx.timing_active.set(true);
     // Process-start timestamp, not stop entry (bash `command_started`).
@@ -1427,7 +1430,7 @@ fn ending_for(ctx: &Ctx, window_pid: Option<u32>) -> Ending {
         return Ending::None;
     }
     let command = window_pid.and_then(target::tmux_command);
-    target::plan(command.as_deref(), ctx.join.get(), &ctx.c("DICTATE_PARAGRAPH_APPS", "claude|codex"))
+    target::plan(command.as_deref(), ctx.join.get(), &ctx.c("DICTATE_PARAGRAPH_APPS", "claude|codex|agy"))
 }
 
 fn record_learning_delivery(
@@ -1850,6 +1853,17 @@ pub fn cmd_doctor(ctx: &Ctx) -> i32 {
             println!("        (disable repeat for this key in your input configuration)");
         }
         Some(false) => show(Level::Ok, "autorepeat off for keycode 197".into()),
+    }
+    // Duplicate `dictate hotkey` listeners both read XInput2 raw events and
+    // fire every action twice.
+    let hotkey_pids = state::hotkey_listener_pids(&uid_string());
+    match hotkey_pids.len() {
+        0 => {}
+        1 => show(Level::Ok, "single dictate hotkey listener".into()),
+        _ => show(
+            Level::Warn,
+            format!("duplicate dictate hotkey listeners running: {hotkey_pids:?}"),
+        ),
     }
     // Correction is optional (a failure pastes the whisper text), so its
     // problems are warnings: they went unnoticed for a day on 2026-11-04.

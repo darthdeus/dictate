@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
+
+if_changed=0
+reload_all=0
+for arg in "$@"; do
+    case "$arg" in
+        --if-changed) if_changed=1 ;;
+        --all) reload_all=1 ;;
+        *)
+            printf 'usage: %s [--if-changed] [--all]\n' "$0" >&2
+            exit 2
+            ;;
+    esac
+done
+
+if (( ! if_changed )); then
+    nix-shell --run 'cargo build --release --locked --target-dir target'
+fi
+
+binary=$PWD/target/release/dictate
+if [[ ! -x $binary || ! $binary -ef $HOME/.local/bin/dictate ]]; then
+    exit 0
+fi
+
+candidates=(dictate-daemon.service dictate-hotkey.service)
+if (( reload_all )); then
+    candidates=(whisper-server.service "${candidates[@]}")
+fi
+
+collect_outdated_units() {
+    local unit pid
+    units=()
+    for unit in "${candidates[@]}"; do
+        pid=$(systemctl --user show --property=MainPID --value "$unit")
+        if [[ $pid != 0 && -e /proc/$pid/exe && ! $binary -ef /proc/$pid/exe ]]; then
+            units+=("$unit")
+        fi
+    done
+}
+
+collect_outdated_units
+if (( ${#units[@]} == 0 )); then
+    exit 0
+fi
+
+rundir=${DICTATE_RUNDIR:-${XDG_RUNTIME_DIR:-/tmp}}
+umask 077
+exec {reload_fd}>> "$rundir/dictate-reload.lock"
+
+# The standalone recorder can outlive its start command when the resident
+# daemon is unavailable. Its existing pidfile records that capture.
+standalone_capture_active() {
+    local recorder_pid
+    [[ -f $rundir/dictate.pid ]] && recorder_pid=$(< "$rundir/dictate.pid") &&
+        [[ $recorder_pid =~ ^[1-9][0-9]*$ ]] && kill -0 "$recorder_pid" 2>/dev/null
+}
+
+# Take the same lock that Dictate holds during capture, transcription and paste.
+# Nonblocking attempts let a stop command take a shared lock while recording.
+while :; do
+    if flock -xn -E 75 "$reload_fd"; then
+        if ! standalone_capture_active; then
+            break
+        fi
+        flock -u "$reload_fd"
+    elif [[ $? != 75 ]]; then
+        exit 1
+    fi
+    sleep 0.5
+done
+
+if [[ ! -x $binary || ! $binary -ef $HOME/.local/bin/dictate ]]; then
+    exit 0
+fi
+
+collect_outdated_units
+if (( ${#units[@]} > 0 )); then
+    systemctl --user try-restart "${units[@]}"
+fi

@@ -63,15 +63,22 @@ mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/dictate"
 cp config.example.toml "${XDG_CONFIG_HOME:-$HOME/.config}/dictate/config.toml"
 ```
 
-The streaming engine currently pins transcribe.cpp's unreleased
-`phrase-boost` commit from a local checkout (a `file://` git source in
-`Cargo.toml`); until that commit is pushed somewhere reachable, the build only
-works on a machine with that checkout. Point `git` at the published repository
-before packaging or publishing.
+The streaming engine pins the `phrase-boost` commit of our `transcribe.cpp`
+fork (`https://github.com/darthdeus/transcribe.cpp` in `Cargo.toml`), which
+adds glossary phrase boosting not yet upstream.
 
 `shell.nix` provides the toolchain (Rust, CMake, Vulkan headers and shader
 compiler for the transcribe.cpp streaming engine): `nix-shell --run 'cargo
 build --release'`.
+
+If `~/.local/bin/dictate` points to this checkout's `target/release/dictate`,
+`./bin/dictate-reload` builds the release binary and reloads `dictate-daemon`
+and `dictate-hotkey` if they are running an older binary (pass `--all` to
+also reload `whisper-server`). The `dictate-build-watch` user service,
+where configured, uses Watchexec to detect a newly published release binary
+and invokes `bin/dictate-reload --if-changed`. Dictate holds a shared lock
+during capture and delivery. The reloader takes that lock exclusively
+before restarting the services.
 
 Install Whisper.cpp and a model separately. The upstream project documents the
 same build and model-download flow in its [README](https://github.com/ggml-org/whisper.cpp/blob/master/README.md):
@@ -142,7 +149,7 @@ and the overlay shows the edited text; keep talking, and the release of the
 talk key pastes the edited start plus the rest.
 
 After the text, dictate leaves the input ready for the next dictation. In
-`DICTATE_PARAGRAPH_APPS` (default `claude|codex`, matched against the command
+`DICTATE_PARAGRAPH_APPS` (default `claude|codex|agy`, matched against the command
 in the focused tmux pane) it sends Ctrl+J twice, a new paragraph; elsewhere a
 space (never Ctrl+J: in a shell that is Enter). `stop --sentence` ends the
 sentence instead: `. `, or a space after the text's own `.`, `?` or `!`.
@@ -150,7 +157,7 @@ sentence instead: `. `, or a space after the text's own `.`, `?` or `!`.
 
 ### Capture corrections you already made
 
-For Codex CLI and Claude Code in tmux: dictate, edit the pasted text in the
+For Codex CLI, Claude Code, and agy in tmux: dictate, edit the pasted text in the
 composer, then invoke `dictate learn` from a hotkey **before sending**. The macro
 pad's default layer-two binding is `f14=learn`; `f18` remains re-paste. This is a
 local draft capture, with no transcription or correction API request.
@@ -209,8 +216,11 @@ pause. With whisper a cut is kept only once its segment holds
 `DICTATE_SEGMENT_MIN_MS` (6 s) of audio, since whisper is less accurate on
 short pieces; shorter ones get a speculative pass that is used if the pause
 was the end. `DICTATE_INCREMENTAL=0` makes each pause pass resend the whole
-recording instead. Without the daemon, `start`/`stop` record per
-process with a whisper snapshot preview.
+recording instead, `DICTATE_EARLY_CORRECT=0` keeps incremental Whisper pause
+passes while deferring LLM correction to `stop`, and
+`DICTATE_PREVIEW_MAX_LAG_MS` pauses the live Nemotron preview if queue lag
+exceeds the threshold so audio capture and release stay fast. Without the
+daemon, `start`/`stop` record per process with a whisper snapshot preview.
 
 The correction asks Qwen on Groq; when that request fails (the free tier's
 daily limit answers 429) it asks the same model on OpenRouter

@@ -106,7 +106,7 @@ pub fn focused_target() -> Result<DraftTarget> {
     let pid = X::connect()?
         .active_window_pid()
         .context("no focused terminal")?;
-    target::draft_target(pid).context("focus a Codex or Claude Code draft in tmux")
+    target::draft_target(pid).context("focus a Codex, Claude Code, or agy draft in tmux")
 }
 
 /// Call only for an archived utterance, after attempting delivery to this target.
