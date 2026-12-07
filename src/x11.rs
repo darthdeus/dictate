@@ -1,18 +1,20 @@
-//! In-process X11: active window class, reading the CLIPBOARD selection, and
-//! owning it (the `clipboard-owner` worker).
+//! In-process X11: active window class/PID, reading and owning the CLIPBOARD
+//! selection (the `clipboard-owner` worker), and synthesizing key chords via
+//! XTest.
 //!
 //! Replaces per-delivery `xdotool getactivewindow getwindowclassname`,
-//! `copyq clipboard` / `xclip -o` reads and `copyq copy` / `xclip` writes,
-//! each a process spawn (copyq: ~40 ms, a Qt client start plus a server
-//! round trip). The paste chord itself still goes through `xdotool key`.
+//! `copyq clipboard` / `xclip -o` reads, `copyq copy` / `xclip` writes, and
+//! `xdotool key` chords, each a process spawn (copyq: ~40 ms, xdotool: ~45 ms).
 
 use anyhow::{bail, Context, Result};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ConnectionExt, CreateWindowAux, EventMask, PropMode, SelectionNotifyEvent,
-    SelectionRequestEvent, Window, WindowClass, SELECTION_NOTIFY_EVENT,
+    SelectionRequestEvent, Window, WindowClass, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
+    SELECTION_NOTIFY_EVENT,
 };
+use x11rb::protocol::xtest::{self, ConnectionExt as _};
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -43,6 +45,7 @@ struct Atoms {
     hint: Atom,
     copyq_owner: Atom,
     net_active_window: Atom,
+    net_wm_pid: Atom,
     /// Property our own window receives conversions into.
     transfer: Atom,
     /// Marks a `clipboard-owner` worker's window.
@@ -72,8 +75,8 @@ impl X {
         let names = [
             "CLIPBOARD", "TARGETS", "TIMESTAMP", "UTF8_STRING", "TEXT",
             "text/plain;charset=utf-8", "text/plain", "INCR", PASSWORD_HINT,
-            "_NET_ACTIVE_WINDOW", "DICTATE_SELECTION", "_DICTATE_CLIPBOARD_OWNER", "_DICTATE_PREV",
-            COPYQ_OWNER,
+            "_NET_ACTIVE_WINDOW", "_NET_WM_PID", "DICTATE_SELECTION", "_DICTATE_CLIPBOARD_OWNER",
+            "_DICTATE_PREV", COPYQ_OWNER,
         ];
         let cookies = names
             .iter()
@@ -86,7 +89,8 @@ impl X {
         let atoms = Atoms {
             clipboard: a[0], targets: a[1], timestamp: a[2], utf8: a[3], text: a[4],
             mime_utf8: a[5], mime_plain: a[6], incr: a[7], hint: a[8],
-            net_active_window: a[9], transfer: a[10], dictate_owner: a[11], dictate_prev: a[12], copyq_owner: a[13],
+            net_active_window: a[9], net_wm_pid: a[10], transfer: a[11], dictate_owner: a[12],
+            dictate_prev: a[13], copyq_owner: a[14],
         };
         conn.flush()?;
         Ok(Self { conn, root, win, atoms })
@@ -95,9 +99,33 @@ impl X {
     /// `_NET_WM_PID` of the EWMH active window.
     pub fn active_window_pid(&self) -> Option<u32> {
         let w = self.active_window()?;
-        let pid_atom = self.conn.intern_atom(false, b"_NET_WM_PID").ok()?.reply().ok()?.atom;
-        let r = self.conn.get_property(false, w, pid_atom, AtomEnum::CARDINAL, 0, 1).ok()?.reply().ok()?;
+        let r = self
+            .conn
+            .get_property(false, w, self.atoms.net_wm_pid, AtomEnum::CARDINAL, 0, 1)
+            .ok()?
+            .reply()
+            .ok()?;
         r.value32().and_then(|mut v| v.next())
+    }
+
+    /// Both WM_CLASS (class half) and `_NET_WM_PID` of the EWMH active window,
+    /// pipelined in one round trip after reading `_NET_ACTIVE_WINDOW`.
+    pub fn active_window_class_and_pid(&self) -> (String, Option<u32>) {
+        let Some(w) = self.active_window() else {
+            return (String::new(), None);
+        };
+        let class_cookie = self.conn.get_property(false, w, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256);
+        let pid_cookie = self.conn.get_property(false, w, self.atoms.net_wm_pid, AtomEnum::CARDINAL, 0, 1);
+        let class = class_cookie
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| wm_class_name(&r.value))
+            .unwrap_or_default();
+        let pid = pid_cookie
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut v| v.next()));
+        (class, pid)
     }
 
     fn active_window(&self) -> Option<Window> {
@@ -243,6 +271,306 @@ impl X {
     pub fn max_serve_bytes(&self) -> usize {
         self.conn.maximum_request_bytes().saturating_sub(1024)
     }
+
+    /// Synthesizes one or more key chords via the XTest extension, clearing any
+    /// held modifier keys first (like `xdotool key --clearmodifiers`) without
+    /// spawning an external process.
+    ///
+    /// Fails before emitting any events if XTest is unavailable or any chord or
+    /// keysym cannot be resolved, so callers can safely fall back to `xdotool`.
+    pub fn send_keys(&self, chords: &[&str], delay: Duration) -> Result<()> {
+        if chords.is_empty() {
+            return Ok(());
+        }
+        let parsed: Vec<(Vec<Modifier>, u32)> = chords
+            .iter()
+            .map(|c| parse_chord(c))
+            .collect::<Result<Vec<_>>>()?;
+
+        self.conn
+            .extension_information(xtest::X11_EXTENSION_NAME)?
+            .context("X server has no XTEST extension")?;
+
+        let setup = self.conn.setup();
+        let min_kc = setup.min_keycode;
+        let max_kc = setup.max_keycode;
+        if max_kc < min_kc {
+            bail!("invalid X11 keycode range ({min_kc}..={max_kc})");
+        }
+        let count = (u16::from(max_kc) - u16::from(min_kc) + 1).min(255) as u8;
+        let kb_cookie = self.conn.get_keyboard_mapping(min_kc, count)?;
+        let km_cookie = self.conn.query_keymap()?;
+        let mapping = kb_cookie.reply()?;
+        let keymap = km_cookie.reply()?;
+
+        // Resolve every chord up front so a missing keysym fails cleanly before
+        // any synthetic events are sent.
+        let mut resolved: Vec<(Vec<u8>, u8)> = Vec::with_capacity(parsed.len());
+        for (i, (mods, keysym)) in parsed.into_iter().enumerate() {
+            let mut mod_kcs = Vec::with_capacity(mods.len());
+            for m in mods {
+                let [primary, fallback] = m.keysyms();
+                let kc = find_keycode(min_kc, mapping.keysyms_per_keycode, &mapping.keysyms, primary)
+                    .or_else(|| find_keycode(min_kc, mapping.keysyms_per_keycode, &mapping.keysyms, fallback))
+                    .with_context(|| format!("modifier {m:?} not mapped on X keyboard"))?;
+                if !mod_kcs.contains(&kc) {
+                    mod_kcs.push(kc);
+                }
+            }
+            let key_kc = find_keycode(min_kc, mapping.keysyms_per_keycode, &mapping.keysyms, keysym)
+                .with_context(|| format!("keysym 0x{keysym:x} for {:?} not mapped on X keyboard", chords[i]))?;
+            resolved.push((mod_kcs, key_kc));
+        }
+
+        // Release any held modifier keycodes before sending chords; we do not
+        // re-press them afterwards so stale keys released by the user during
+        // transcription can never get stuck.
+        let held_mods = held_modifier_keycodes(
+            min_kc,
+            mapping.keysyms_per_keycode,
+            &mapping.keysyms,
+            &keymap.keys,
+        );
+        if !held_mods.is_empty() {
+            for kc in held_mods {
+                self.conn.xtest_fake_input(KEY_RELEASE_EVENT, kc, CURRENT_TIME, NONE, 0, 0, 0)?;
+            }
+            self.conn.flush()?;
+        }
+
+        let mut guard = KeyGuard { conn: &self.conn, pressed: Vec::new() };
+        for (i, (mod_kcs, key_kc)) in resolved.iter().enumerate() {
+            for &mc in mod_kcs {
+                guard.press(mc)?;
+            }
+            guard.press(*key_kc)?;
+            self.conn.flush()?;
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            guard.release_all()?;
+            self.conn.flush()?;
+            if i + 1 < resolved.len() && !delay.is_zero() {
+                std::thread::sleep(delay / 2);
+            }
+        }
+        self.conn.sync()?;
+        Ok(())
+    }
+}
+
+/// Ensures every key pressed by `send_keys` is released in reverse order even
+/// if an X11 request fails mid-chord.
+struct KeyGuard<'a> {
+    conn: &'a RustConnection,
+    pressed: Vec<u8>,
+}
+
+impl<'a> KeyGuard<'a> {
+    fn press(&mut self, kc: u8) -> Result<()> {
+        self.conn.xtest_fake_input(KEY_PRESS_EVENT, kc, CURRENT_TIME, NONE, 0, 0, 0)?;
+        self.pressed.push(kc);
+        Ok(())
+    }
+
+    fn release_all(&mut self) -> Result<()> {
+        let mut first_err = None;
+        while let Some(kc) = self.pressed.pop() {
+            if let Err(e) = self.conn.xtest_fake_input(KEY_RELEASE_EVENT, kc, CURRENT_TIME, NONE, 0, 0, 0) {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e.into());
+        }
+        Ok(())
+    }
+}
+
+impl Drop for KeyGuard<'_> {
+    fn drop(&mut self) {
+        if !self.pressed.is_empty() {
+            let _ = self.release_all();
+            let _ = self.conn.flush();
+        }
+    }
+}
+
+/// Modifier keys supported in chord notation (`parse_chord`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Modifier {
+    Ctrl,
+    Shift,
+    Alt,
+    Super,
+}
+
+impl Modifier {
+    /// Primary and fallback X11 keysyms for this modifier (`*_L`, `*_R`).
+    pub fn keysyms(self) -> [u32; 2] {
+        match self {
+            Modifier::Ctrl => [0xffe3, 0xffe4],  // Control_L, Control_R
+            Modifier::Shift => [0xffe1, 0xffe2], // Shift_L, Shift_R
+            Modifier::Alt => [0xffe9, 0xffea],   // Alt_L, Alt_R
+            Modifier::Super => [0xffeb, 0xffec], // Super_L, Super_R
+        }
+    }
+}
+
+/// Non-lock modifier keysyms cleared when held before synthesizing chords.
+const MODIFIER_KEYSYMS: &[u32] = &[
+    0xffe1, // Shift_L
+    0xffe2, // Shift_R
+    0xffe3, // Control_L
+    0xffe4, // Control_R
+    0xffe7, // Meta_L
+    0xffe8, // Meta_R
+    0xffe9, // Alt_L
+    0xffea, // Alt_R
+    0xffeb, // Super_L
+    0xffec, // Super_R
+    0xffed, // Hyper_L
+    0xffee, // Hyper_R
+    0xfe03, // ISO_Level3_Shift
+];
+
+fn parse_modifier(tok: &str) -> Option<Modifier> {
+    match tok.to_ascii_lowercase().as_str() {
+        "ctrl" | "control" | "control_l" | "control_r" => Some(Modifier::Ctrl),
+        "shift" | "shift_l" | "shift_r" => Some(Modifier::Shift),
+        "alt" | "alt_l" | "alt_r" | "meta" | "mod1" => Some(Modifier::Alt),
+        "super" | "super_l" | "super_r" | "mod4" => Some(Modifier::Super),
+        _ => None,
+    }
+}
+
+/// Maps an X11/xdotool key name (single printable ASCII char or common keysym
+/// name) to its X11 keysym value.
+pub fn keysym_for_name(name: &str) -> Option<u32> {
+    let bytes = name.as_bytes();
+    if bytes.len() == 1 {
+        let b = bytes[0];
+        if (0x21..=0x7e).contains(&b) {
+            return Some(u32::from(b));
+        }
+        return None;
+    }
+    match name {
+        "space" | "Space" => Some(0x0020),
+        "BackSpace" | "backspace" => Some(0xff08),
+        "Tab" | "tab" => Some(0xff09),
+        "Return" | "return" | "Enter" | "enter" => Some(0xff0d),
+        "Escape" | "escape" | "Esc" | "esc" => Some(0xff1b),
+        "Home" | "home" => Some(0xff50),
+        "Left" | "left" => Some(0xff51),
+        "Up" | "up" => Some(0xff52),
+        "Right" | "right" => Some(0xff53),
+        "Down" | "down" => Some(0xff54),
+        "Prior" | "Page_Up" | "page_up" => Some(0xff55),
+        "Next" | "Page_Down" | "page_down" => Some(0xff56),
+        "End" | "end" => Some(0xff57),
+        "Insert" | "insert" => Some(0xff63),
+        "Delete" | "delete" => Some(0xffff),
+        "plus" => Some(0x002b),
+        "minus" => Some(0x002d),
+        "equal" => Some(0x003d),
+        "comma" => Some(0x002c),
+        "period" => Some(0x002e),
+        "slash" => Some(0x002f),
+        "semicolon" => Some(0x003b),
+        "apostrophe" => Some(0x0027),
+        "grave" => Some(0x0060),
+        "bracketleft" => Some(0x005b),
+        "backslash" => Some(0x005c),
+        "bracketright" => Some(0x005d),
+        "F1" | "f1" => Some(0xffbe),
+        "F2" | "f2" => Some(0xffbf),
+        "F3" | "f3" => Some(0xffc0),
+        "F4" | "f4" => Some(0xffc1),
+        "F5" | "f5" => Some(0xffc2),
+        "F6" | "f6" => Some(0xffc3),
+        "F7" | "f7" => Some(0xffc4),
+        "F8" | "f8" => Some(0xffc5),
+        "F9" | "f9" => Some(0xffc6),
+        "F10" | "f10" => Some(0xffc7),
+        "F11" | "f11" => Some(0xffc8),
+        "F12" | "f12" => Some(0xffc9),
+        _ => None,
+    }
+}
+
+/// Parses an xdotool-style chord (`"ctrl+shift+v"`, `"ctrl+j"`, `"Return"`)
+/// into deduplicated modifiers and its X11 keysym.
+pub fn parse_chord(chord: &str) -> Result<(Vec<Modifier>, u32)> {
+    let chord = chord.trim();
+    if chord.is_empty() {
+        bail!("empty key chord");
+    }
+    let parts: Vec<&str> = chord.split('+').collect();
+    if parts.iter().any(|p| p.is_empty()) {
+        bail!("malformed key chord: {chord:?}");
+    }
+    let (&key_part, mod_parts) = parts.split_last().unwrap();
+    let mut mods = Vec::with_capacity(mod_parts.len());
+    for &m in mod_parts {
+        let Some(modifier) = parse_modifier(m) else {
+            bail!("unknown modifier {m:?} in chord {chord:?}");
+        };
+        if !mods.contains(&modifier) {
+            mods.push(modifier);
+        }
+    }
+    let Some(keysym) = keysym_for_name(key_part) else {
+        bail!("unknown key {key_part:?} in chord {chord:?}");
+    };
+    Ok((mods, keysym))
+}
+
+/// Finds the first keycode mapped to `target` keysym in a keyboard mapping
+/// table, preferring column 0 (base unshifted level) over higher shift levels.
+fn find_keycode(min_keycode: u8, keysyms_per_keycode: u8, keysyms: &[u32], target: u32) -> Option<u8> {
+    let stride = usize::from(keysyms_per_keycode);
+    if stride == 0 || target == 0 {
+        return None;
+    }
+    for (idx, row) in keysyms.chunks_exact(stride).enumerate() {
+        if row[0] == target {
+            return min_keycode.checked_add(u8::try_from(idx).ok()?);
+        }
+    }
+    for (idx, row) in keysyms.chunks_exact(stride).enumerate() {
+        if row.iter().skip(1).any(|&ks| ks == target) {
+            return min_keycode.checked_add(u8::try_from(idx).ok()?);
+        }
+    }
+    None
+}
+
+/// Returns every modifier keycode in the mapping that is currently pressed in
+/// `keymap` (32-byte `QueryKeymap` bitmask).
+fn held_modifier_keycodes(
+    min_keycode: u8,
+    keysyms_per_keycode: u8,
+    keysyms: &[u32],
+    keymap: &[u8; 32],
+) -> Vec<u8> {
+    let stride = usize::from(keysyms_per_keycode);
+    if stride == 0 {
+        return Vec::new();
+    }
+    let mut held = Vec::new();
+    for (idx, row) in keysyms.chunks_exact(stride).enumerate() {
+        let Some(kc) = u8::try_from(idx).ok().and_then(|o| min_keycode.checked_add(o)) else {
+            break;
+        };
+        let pressed = (keymap[(kc / 8) as usize] & (1 << (kc % 8))) != 0;
+        if pressed && row.iter().any(|ks| MODIFIER_KEYSYMS.contains(ks)) {
+            held.push(kc);
+        }
+    }
+    held
 }
 
 /// Class half of a WM_CLASS value (`instance\0class\0`).
@@ -414,5 +742,86 @@ mod tests {
     #[test]
     fn latin1_replaces_wide_chars() {
         assert_eq!(latin1("caf\u{e9} \u{17e}"), b"caf\xe9 ?".to_vec());
+    }
+
+    #[test]
+    fn parse_chord_handles_paste_and_ending_chords() {
+        assert_eq!(parse_chord("ctrl+v").unwrap(), (vec![Modifier::Ctrl], u32::from(b'v')));
+        assert_eq!(
+            parse_chord("ctrl+shift+v").unwrap(),
+            (vec![Modifier::Ctrl, Modifier::Shift], u32::from(b'v'))
+        );
+        assert_eq!(parse_chord("ctrl+j").unwrap(), (vec![Modifier::Ctrl], u32::from(b'j')));
+        assert_eq!(parse_chord("Return").unwrap(), (vec![], 0xff0d));
+        assert_eq!(parse_chord("BackSpace").unwrap(), (vec![], 0xff08));
+        assert_eq!(
+            parse_chord("Super+Alt+F12").unwrap(),
+            (vec![Modifier::Super, Modifier::Alt], 0xffc9)
+        );
+        // Duplicate modifiers are deduplicated in order.
+        assert_eq!(
+            parse_chord("ctrl+Control+shift+v").unwrap(),
+            (vec![Modifier::Ctrl, Modifier::Shift], u32::from(b'v'))
+        );
+    }
+
+    #[test]
+    fn parse_chord_rejects_malformed_and_unknown() {
+        for bad in ["", "   ", "ctrl+", "+v", "ctrl++v", "ctrl", "ctrl+shift", "bogus+v", "ctrl+NoSuchKey"] {
+            assert!(parse_chord(bad).is_err(), "expected error for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn keysym_table_covers_common_keys() {
+        assert_eq!(keysym_for_name("v"), Some(0x0076));
+        assert_eq!(keysym_for_name("j"), Some(0x006a));
+        assert_eq!(keysym_for_name("space"), Some(0x0020));
+        assert_eq!(keysym_for_name("Escape"), Some(0xff1b));
+        assert_eq!(keysym_for_name("Delete"), Some(0xffff));
+        assert_eq!(keysym_for_name("Tab"), Some(0xff09));
+        assert_eq!(keysym_for_name("F1"), Some(0xffbe));
+        assert_eq!(keysym_for_name("F12"), Some(0xffc9));
+        assert_eq!(keysym_for_name(""), None);
+        assert_eq!(keysym_for_name(" "), None);
+    }
+
+    #[test]
+    fn find_keycode_prefers_base_column() {
+        // min_keycode=8, 2 keysyms per keycode:
+        // kc 8: ['a', 'v'] (v only in shifted level)
+        // kc 9: ['v', 'V'] (v in base level 0)
+        // kc 10: [Control_L, 0]
+        let table = [
+            u32::from(b'a'), u32::from(b'v'),
+            u32::from(b'v'), u32::from(b'V'),
+            0xffe3, 0,
+        ];
+        assert_eq!(find_keycode(8, 2, &table, u32::from(b'v')), Some(9));
+        assert_eq!(find_keycode(8, 2, &table, u32::from(b'V')), Some(9));
+        assert_eq!(find_keycode(8, 2, &table, 0xffe3), Some(10));
+        assert_eq!(find_keycode(8, 2, &table, u32::from(b'z')), None);
+        assert_eq!(find_keycode(8, 0, &table, u32::from(b'v')), None);
+        assert_eq!(find_keycode(8, 2, &table, 0), None);
+    }
+
+    #[test]
+    fn held_modifier_keycodes_detects_only_pressed_modifiers() {
+        // kc 37 = Control_L, kc 38 = 'a', kc 39 = Shift_L, kc 40 = Caps_Lock
+        let table = [
+            0xffe3, 0,
+            u32::from(b'a'), 0,
+            0xffe1, 0,
+            0xffe5, 0,
+        ];
+        let mut keymap = [0u8; 32];
+        // Press kc 37 (Control_L), kc 38 ('a'), and kc 40 (Caps_Lock).
+        for kc in [37u8, 38, 40] {
+            keymap[(kc / 8) as usize] |= 1 << (kc % 8);
+        }
+        assert_eq!(held_modifier_keycodes(37, 2, &table, &keymap), vec![37]);
+        // Also press kc 39 (Shift_L).
+        keymap[(39 / 8) as usize] |= 1 << (39 % 8);
+        assert_eq!(held_modifier_keycodes(37, 2, &table, &keymap), vec![37, 39]);
     }
 }

@@ -119,6 +119,7 @@ dictate history     # list recoverable dictations
 dictate retry latest
 dictate learn       # save corrections from the focused CLI draft, before sending
 dictate corrections # list saved captures
+dictate review      # interactively approve gold labels or add mishearings
 dictate replay 50   # re-run saved recordings through the text path, read-only
 ```
 
@@ -193,10 +194,14 @@ spans, repeated text and unrelated drafts remain review candidates.
 Capturing never silently creates a training label. Inspect with
 `dictate correction CAPTURE_ID`; after checking that a matched span represents
 what was spoken, `dictate correction CAPTURE_ID --approve HISTORY_ID` writes
-`transcript.gold.txt` and its provenance for that recording. Approval requires
-one unambiguous match, preserves any existing different gold label, and rejects
-spoken-edit recordings whose saved audio covers only the post-edit tail. No
-recognizer is retrained or switched automatically. The existing fine-tuning
+`transcript.gold.txt` and its provenance for that recording. To work through
+unreviewed captures interactively (oldest first), run `dictate review` (or
+`dictate review --dry-run` to preview without changing anything): for each
+capture you can approve its gold label (`a`), append its word replacements to
+`mishearings.txt` (`m`), do both (`b`), skip (`s`), or quit (`q`). Approval
+requires one unambiguous match, preserves any existing different gold label, and
+rejects spoken-edit recordings whose saved audio covers only the post-edit tail.
+No recognizer is retrained or switched automatically. The existing fine-tuning
 collectors already prefer gold labels; keep their evaluation split fixed.
 
 The isolated checks are `python3 bench/check-learn-editor.py` for the editor
@@ -234,6 +239,12 @@ The correction also formats code for agent chats: file names, paths,
 commands, flags, environment variables and identifiers get backticks
 ("claude dot md" -> `CLAUDE.md`, "dash dash release" -> `--release`);
 names like Rust or Locika stay plain. `DICTATE_CORRECT_FORMAT=0` turns it off.
+
+For project-specific vocabulary, drop a `.dictate-terms` file in a repository
+root (comma- or newline-separated terms; blank lines and `#` comments are
+ignored). When dictating inside a tmux pane, `dictate` walks up to the repo's
+`.git` boundary and merges those terms into the active glossary alongside
+`DICTATE_TERMS`. Set `DICTATE_REPO_TERMS=0` to disable per-repo loading.
 
 The GTK overlay (`bin/dictate-overlay`, `lib/dictate-overlay/overlay.py`) is
 built on first use. If Nix or the `<nixpkgs>` channel is unavailable, it

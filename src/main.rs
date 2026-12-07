@@ -101,6 +101,12 @@ enum Command {
         #[arg(long, value_name = "HISTORY_ID")]
         approve: Option<String>,
     },
+    /// Interactively review unreviewed draft captures (approve gold labels or add mishearings)
+    Review {
+        /// Print what would be reviewed without modifying anything
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Hidden: editor-wrapper handoff (exit 3 means open the normal editor)
     #[command(hide = true)]
     LearnEditor {
@@ -177,6 +183,7 @@ fn main() -> anyhow::Result<()> {
             "{}",
             dictate_lib::learn::show(&ctx()?, &id, approve.as_deref())?
         ),
+        Command::Review { dry_run } => return dictate_lib::learn::review(&ctx()?, dry_run),
         Command::LearnEditor { args } => {
             if !dictate_lib::learn::editor_capture(&ctx()?, &args)? {
                 std::process::exit(3);

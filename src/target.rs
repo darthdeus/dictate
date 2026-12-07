@@ -12,8 +12,13 @@
 //! pid leads (through `/proc`) to its `tmux: client`, and `tmux list-clients`
 //! to that client's active pane. `DICTATE_JOIN=off` pastes the text alone.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+const REPO_TERMS_FILE: &str = ".dictate-terms";
+const REPO_TERMS_MAX_DEPTH: usize = 8;
+const REPO_TERMS_MAX_BYTES: usize = 600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Join {
@@ -77,6 +82,104 @@ fn client_fields(window_pid: u32, fields: &str) -> Option<Vec<String>> {
 /// The command in the active pane of the tmux client under `window_pid`.
 pub fn tmux_command(window_pid: u32) -> Option<String> {
     client_fields(window_pid, "#{pane_current_command}")?.into_iter().next()
+}
+
+/// The working directory of the active pane of the tmux client under `window_pid`.
+pub fn tmux_pane_path(window_pid: u32) -> Option<PathBuf> {
+    client_fields(window_pid, "#{pane_current_path}")?
+        .into_iter()
+        .next()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Walk upward from `start` (up to 8 levels, stopping after checking the
+/// directory containing `.git`) looking for `.dictate-terms`.
+pub fn find_repo_terms_file(start: &Path) -> Option<PathBuf> {
+    let mut dir = start;
+    for _ in 0..REPO_TERMS_MAX_DEPTH {
+        let candidate = dir.join(REPO_TERMS_FILE);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+        if dir.join(".git").exists() {
+            break;
+        }
+        dir = dir.parent()?;
+    }
+    None
+}
+
+/// Parse comma- or newline-separated glossary terms, skipping blank lines and
+/// `#` comments, trimming whitespace, deduplicating case-insensitively, and
+/// capping the joined output length at `max_bytes`.
+pub fn parse_repo_terms(text: &str, max_bytes: usize) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut used = 0usize;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        for raw in line.split(',') {
+            let term = raw.trim();
+            if term.is_empty() {
+                continue;
+            }
+            if !seen.insert(term.to_lowercase()) {
+                continue;
+            }
+            let sep = if out.is_empty() { 0 } else { 2 };
+            let next = used.saturating_add(sep).saturating_add(term.len());
+            if next > max_bytes {
+                return out;
+            }
+            used = next;
+            out.push(term.to_string());
+        }
+    }
+    out
+}
+
+/// Load per-repo glossary terms from the nearest `.dictate-terms` above `dir`.
+pub fn load_repo_terms(dir: &Path) -> Vec<String> {
+    let Some(path) = find_repo_terms_file(dir) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    parse_repo_terms(&text, REPO_TERMS_MAX_BYTES)
+}
+
+/// Append `extra` terms not already present case-insensitively in `base`,
+/// comma-separated.
+pub fn merge_terms(base: &str, extra: &[String]) -> String {
+    let mut seen: HashSet<String> = base
+        .split([',', '\n'])
+        .map(|t| t.trim().to_lowercase())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut added = Vec::new();
+    for term in extra {
+        let trimmed = term.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_lowercase()) {
+            added.push(trimmed);
+        }
+    }
+    if added.is_empty() {
+        return base.to_string();
+    }
+    let base_trimmed = base.trim_end().trim_end_matches(',').trim_end();
+    if base_trimmed.is_empty() {
+        added.join(", ")
+    } else {
+        format!("{base_trimmed}, {}", added.join(", "))
+    }
 }
 
 /// A concrete CLI instance, not just a reused pane name.
@@ -239,5 +342,97 @@ mod tests {
         assert_eq!(Ending::Sentence.apply("does it work?"), "does it work? ");
         assert_eq!(Ending::Space.apply("hi"), "hi ");
         assert_eq!(Ending::Paragraph.apply("hi"), "hi");
+    }
+
+    #[test]
+    fn find_repo_terms_walks_up_from_nested_subdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let nested = repo.join("src/a/b/c");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+        let terms_file = repo.join(".dictate-terms");
+        std::fs::write(&terms_file, "Zephyr, WGPU\n").unwrap();
+
+        assert_eq!(find_repo_terms_file(&repo), Some(terms_file.clone()));
+        assert_eq!(find_repo_terms_file(&nested), Some(terms_file));
+        assert_eq!(load_repo_terms(&nested), vec!["Zephyr", "WGPU"]);
+    }
+
+    #[test]
+    fn find_repo_terms_stops_at_git_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outer_terms = tmp.path().join(".dictate-terms");
+        std::fs::write(&outer_terms, "OuterTerm\n").unwrap();
+
+        let repo = tmp.path().join("repo");
+        let nested = repo.join("sub");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&nested).unwrap();
+
+        assert_eq!(find_repo_terms_file(&nested), None);
+        assert_eq!(find_repo_terms_file(&repo), None);
+        assert!(load_repo_terms(&nested).is_empty());
+    }
+
+    #[test]
+    fn find_repo_terms_respects_max_depth() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(".dictate-terms"), "RootTerm\n").unwrap();
+        let mut deep = tmp.path().to_path_buf();
+        for i in 0..8 {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        // 8 levels below tmp => tmp is the 9th directory checked, beyond the 8-level cap.
+        assert_eq!(find_repo_terms_file(&deep), None);
+        assert_eq!(
+            find_repo_terms_file(deep.parent().unwrap()),
+            Some(tmp.path().join(".dictate-terms"))
+        );
+    }
+
+    #[test]
+    fn parse_repo_terms_handles_comments_dedup_and_byte_cap() {
+        let input = "\
+# repo glossary
+  Zephyr ,  whisper.cpp, zephyr
+
+# another comment
+  Nemotron
+  nemotron,   x11rb ,
+  Parakeet
+";
+        assert_eq!(
+            parse_repo_terms(input, 600),
+            vec!["Zephyr", "whisper.cpp", "Nemotron", "x11rb", "Parakeet"]
+        );
+
+        // "Zephyr, whisper.cpp" is 19 bytes; adding ", Nemotron" would be 29 bytes.
+        let capped = parse_repo_terms(input, 20);
+        assert_eq!(capped, vec!["Zephyr", "whisper.cpp"]);
+        assert!(capped.join(", ").len() <= 20);
+        assert!(parse_repo_terms(input, 0).is_empty());
+    }
+
+    #[test]
+    fn merge_terms_deduplicates_case_insensitively() {
+        let extra = vec![
+            "whisper".into(),
+            "Zephyr".into(),
+            "zephyr".into(),
+            "  WGPU  ".into(),
+            "".into(),
+        ];
+        assert_eq!(
+            merge_terms("Rust, Whisper, NixOS", &extra),
+            "Rust, Whisper, NixOS, Zephyr, WGPU"
+        );
+        assert_eq!(
+            merge_terms("Rust, Whisper", &["RUST".into(), "whisper".into()]),
+            "Rust, Whisper"
+        );
+        assert_eq!(merge_terms("", &extra), "whisper, Zephyr, WGPU");
+        assert_eq!(merge_terms("Rust, ", &["Cargo".into()]), "Rust, Cargo");
     }
 }

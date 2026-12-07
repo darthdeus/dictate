@@ -8,10 +8,10 @@
 //! (`have_copyq`), never per clipboard op.
 //!
 //! Two engines (`DICTATE_PASTE_ENGINE`): `native` (default) owns the
-//! CLIPBOARD from a `clipboard-owner` worker over its own X connection and
-//! hands it back to copyq/xclip after the settle delay; `tools` runs
-//! copyq/xclip for every step. Both keep the guards above; the chord goes
-//! through `xdotool key` in both.
+//! CLIPBOARD from a `clipboard-owner` worker over its own X connection, sends
+//! key chords in-process via XTest (falling back to `xdotool key`), and hands
+//! the clipboard back to copyq/xclip after the settle delay; `tools` runs
+//! copyq/xclip/xdotool for every step. Both keep the guards above.
 
 use anyhow::{Context, Result};
 use std::path::Path;

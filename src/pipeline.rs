@@ -52,6 +52,8 @@ pub struct Ctx {
     /// What follows a dictation (`target`); `stop --sentence` sets
     /// `Sentence`.
     pub join: std::cell::Cell<Join>,
+    /// Cached per-repo glossary terms from the focused tmux pane's `.dictate-terms`.
+    repo_terms: std::cell::OnceCell<Vec<String>>,
 }
 
 impl Ctx {
@@ -82,6 +84,7 @@ impl Ctx {
             corrected_by: std::cell::RefCell::new(None),
             correct_failures: std::cell::RefCell::new(None),
             join: std::cell::Cell::new(Join::Paragraph),
+            repo_terms: std::cell::OnceCell::new(),
         })
     }
 
@@ -137,9 +140,29 @@ impl Ctx {
         self.c("DICTATE_VAD_MODEL", &default_model_file("ggml-silero-v5.1.2.bin"))
     }
     /// Glossary for restyle and correction. Separate from the whisper
-    /// prompt, which reads best as an example sentence.
+    /// prompt, which reads best as an example sentence. Merges optional
+    /// per-repo `.dictate-terms` from the focused tmux pane when enabled.
     pub fn terms(&self) -> String {
-        self.cfg.get("DICTATE_TERMS").map(str::to_string).unwrap_or_else(|| self.c("DICTATE_PROMPT", ""))
+        let base = self
+            .cfg
+            .get("DICTATE_TERMS")
+            .map(str::to_string)
+            .unwrap_or_else(|| self.c("DICTATE_PROMPT", ""));
+        if self.c("DICTATE_REPO_TERMS", "1") != "1" {
+            return base;
+        }
+        let extra = self.repo_terms.get_or_init(|| {
+            if cfg!(test) {
+                return Vec::new();
+            }
+            X::connect()
+                .ok()
+                .and_then(|x| x.active_window_pid())
+                .and_then(target::tmux_pane_path)
+                .map(|dir| target::load_repo_terms(&dir))
+                .unwrap_or_default()
+        });
+        target::merge_terms(&base, extra)
     }
     /// What produces the final text, shown on the overlay.
     pub fn state_dir(&self) -> PathBuf {
@@ -756,12 +779,19 @@ fn finish_stop(ctx: &Ctx, early: Option<EarlyPass>) -> Result<()> {
         }
         notify_done(ctx, "Copied to clipboard", &raw, &text, entry.as_deref(), dur);
     } else {
-        let destination = crate::learn::focused_target().ok();
-        deliver_with(ctx, &text, prefetch);
+        let outcome = deliver_with(ctx, &text, prefetch, entry.is_some());
         ctx.mark("delivery_returned");
         if let Some(e) = &entry {
             ctx.history.set_status(e, "delivery-attempted");
-            record_learning_delivery(ctx, e, &text, destination, audio_aligned);
+            record_learning_delivery(
+                ctx,
+                e,
+                &text,
+                outcome.destination,
+                outcome.ending,
+                outcome.x.as_ref(),
+                audio_aligned,
+            );
         }
         notify_done(ctx, "Pasted", &raw, &text, entry.as_deref(), dur);
     }
@@ -1394,20 +1424,34 @@ fn prefetch_delivery(ctx: &Ctx) -> DeliveryPrefetch {
     }
 }
 
+/// Metadata gathered while delivering, reused by `record_learning_delivery`
+/// so we do not re-open X or re-scan `/proc` + `tmux` for the ending.
+struct DeliveryOutcome {
+    destination: Option<target::DraftTarget>,
+    ending: Ending,
+    x: Option<X>,
+}
+
 /// Owns the clipboard from here: reads previous contents first (bash order),
 /// verifies ownership, sends one chord, restores in background.
 pub fn deliver(ctx: &Ctx, text: &str) {
-    deliver_with(ctx, text, None)
+    let _ = deliver_with(ctx, text, None, false);
 }
 
 /// `deliver` with the work `prefetch_delivery` started (`None`: do it now).
-fn deliver_with(ctx: &Ctx, text: &str, prefetch: Option<DeliveryPrefetch>) {
+fn deliver_with(
+    ctx: &Ctx,
+    text: &str,
+    prefetch: Option<DeliveryPrefetch>,
+    need_destination: bool,
+) -> DeliveryOutcome {
     let mode = InputMode::parse(&ctx.c("DICTATE_INPUT", "auto"));
     if mode == InputMode::Type {
-        let ending = ending_for(ctx, ctx.xdotool().active_window_pid());
+        let window_pid = ctx.xdotool().active_window_pid();
+        let (destination, ending) = resolve_target_and_ending(ctx, window_pid, need_destination);
         let _ = ctx.xdotool().type_text(&ending.apply(text), &ctx.c("DICTATE_TYPE_DELAY", "4"));
         send_ending(ctx, ending);
-        return;
+        return DeliveryOutcome { destination, ending, x: None };
     }
     let p = prefetch.unwrap_or_default();
     if paste_engine(ctx) == PasteEngine::Native {
@@ -1415,13 +1459,47 @@ fn deliver_with(ctx: &Ctx, text: &str, prefetch: Option<DeliveryPrefetch>) {
             Some(Ok(Ok(x))) => Ok(x),
             _ => X::connect(),
         };
-        let r = x.and_then(|x| deliver_native(ctx, text, mode, &x, p.owner));
-        match r {
-            Ok(()) => return,
-            Err(e) => append_log(&ctx.log, &format!("note: native paste unavailable ({e:#}), using copyq/xclip")),
+        match x {
+            Ok(x) => match deliver_native(ctx, text, mode, &x, p.owner, need_destination) {
+                Ok((destination, ending)) => {
+                    return DeliveryOutcome { destination, ending, x: Some(x) };
+                }
+                Err(e) => append_log(
+                    &ctx.log,
+                    &format!("note: native paste unavailable ({e:#}), using copyq/xclip"),
+                ),
+            },
+            Err(e) => append_log(
+                &ctx.log,
+                &format!("note: native paste unavailable ({e:#}), using copyq/xclip"),
+            ),
         }
     }
-    deliver_tools(ctx, text, mode, p.tools.and_then(|h| h.join().ok()));
+    let (destination, ending) = deliver_tools(
+        ctx,
+        text,
+        mode,
+        p.tools.and_then(|h| h.join().ok()),
+        need_destination,
+    );
+    DeliveryOutcome { destination, ending, x: None }
+}
+
+fn paste_key_delay(ctx: &Ctx) -> std::time::Duration {
+    let ms = delivery::paste_delay_ms(&ctx.c("DICTATE_PASTE_KEY_DELAY", "0.012")).max(0) as u64;
+    std::time::Duration::from_millis(ms)
+}
+
+/// What follows the dictation given the focused tmux pane's command (if any).
+fn ending_for_command(ctx: &Ctx, command: Option<&str>) -> Ending {
+    if ctx.c("DICTATE_JOIN", "smart") == "off" {
+        return Ending::None;
+    }
+    target::plan(
+        command,
+        ctx.join.get(),
+        &ctx.c("DICTATE_PARAGRAPH_APPS", "claude|codex|agy"),
+    )
 }
 
 /// What follows the dictation in the focused window (`target`).
@@ -1429,8 +1507,31 @@ fn ending_for(ctx: &Ctx, window_pid: Option<u32>) -> Ending {
     if ctx.c("DICTATE_JOIN", "smart") == "off" {
         return Ending::None;
     }
+    if ctx.join.get() == Join::Sentence {
+        return Ending::Sentence;
+    }
     let command = window_pid.and_then(target::tmux_command);
-    target::plan(command.as_deref(), ctx.join.get(), &ctx.c("DICTATE_PARAGRAPH_APPS", "claude|codex|agy"))
+    ending_for_command(ctx, command.as_deref())
+}
+
+/// Resolves the learning `DraftTarget` (when requested) and `Ending` from one
+/// `window_pid`, reusing `DraftTarget::app` as the tmux command so `/proc` and
+/// `tmux` are not queried twice before delivery.
+fn resolve_target_and_ending(
+    ctx: &Ctx,
+    window_pid: Option<u32>,
+    need_destination: bool,
+) -> (Option<target::DraftTarget>, Ending) {
+    let destination = if need_destination {
+        window_pid.and_then(target::draft_target)
+    } else {
+        None
+    };
+    let ending = match &destination {
+        Some(dest) => ending_for_command(ctx, Some(&dest.app)),
+        None => ending_for(ctx, window_pid),
+    };
+    (destination, ending)
 }
 
 fn record_learning_delivery(
@@ -1438,14 +1539,20 @@ fn record_learning_delivery(
     entry: &Path,
     text: &str,
     destination: Option<target::DraftTarget>,
+    ending: Ending,
+    x: Option<&X>,
     audio_aligned: bool,
 ) {
-    let Some(destination) =
-        destination.filter(|t| crate::learn::focused_target().ok().as_ref() == Some(t))
-    else {
+    let Some(destination) = destination.filter(|t| {
+        let current = match x {
+            Some(x) => x.active_window_pid().and_then(target::draft_target),
+            None => crate::learn::focused_target().ok(),
+        };
+        current.as_ref() == Some(t)
+    }) else {
         return;
     };
-    let delivered = match ending_for(ctx, Some(destination.window_pid)) {
+    let delivered = match ending {
         Ending::Paragraph => format!("{text}\n\n"),
         ending => ending.apply(text),
     };
@@ -1459,6 +1566,19 @@ fn record_learning_delivery(
     }
 }
 
+fn send_paste_native(ctx: &Ctx, x: &X, chord: &str) {
+    if let Err(e) = x.send_keys(&[chord], paste_key_delay(ctx)) {
+        append_log(&ctx.log, &format!("note: native XTest paste failed ({e:#}), using xdotool"));
+        let _ = ctx.xdotool().send_paste(
+            chord,
+            &ctx.c("DICTATE_PASTE_KEY_DELAY", "0.012"),
+            ctx.timing_tsv(),
+        );
+    } else {
+        ctx.mark("paste_shortcut_sent");
+    }
+}
+
 /// The keys an ending sends after the text (`Ending::apply` adds the rest).
 fn send_ending(ctx: &Ctx, ending: Ending) {
     if ending == Ending::Paragraph {
@@ -1466,19 +1586,35 @@ fn send_ending(ctx: &Ctx, ending: Ending) {
     }
 }
 
+fn send_ending_native(ctx: &Ctx, x: &X, ending: Ending) {
+    if ending == Ending::Paragraph {
+        if let Err(e) = x.send_keys(&["ctrl+j", "ctrl+j"], paste_key_delay(ctx)) {
+            append_log(&ctx.log, &format!("note: native XTest ending failed ({e:#}), using xdotool"));
+            send_ending(ctx, ending);
+        }
+    }
+}
+
 /// The native engine. `Err` only before anything reached the window, so
 /// the caller can fall back to the tools engine.
-fn deliver_native(ctx: &Ctx, text: &str, mode: InputMode, x: &X, owner: Option<OwnerWorker>) -> Result<()> {
-    let cls = x.active_window_class();
+fn deliver_native(
+    ctx: &Ctx,
+    text: &str,
+    mode: InputMode,
+    x: &X,
+    owner: Option<OwnerWorker>,
+    need_destination: bool,
+) -> Result<(Option<target::DraftTarget>, Ending)> {
+    let (cls, window_pid) = x.active_window_class_and_pid();
     ctx.mark("window_class_read");
-    let ending = ending_for(ctx, x.active_window_pid());
+    let (destination, ending) = resolve_target_and_ending(ctx, window_pid, need_destination);
     let joined = ending.apply(text);
     let text = joined.as_str();
     let chord = match delivery::select_action(mode, &cls, &ctx.c("DICTATE_TERMINALS", delivery::DEFAULT_TERMINALS)) {
         DeliveryAction::Type => {
             let _ = ctx.xdotool().type_text(text, &ctx.c("DICTATE_TYPE_DELAY", "4"));
-            send_ending(ctx, ending);
-            return Ok(());
+            send_ending_native(ctx, x, ending);
+            return Ok((destination, ending));
         }
         DeliveryAction::Paste { chord } => chord,
     };
@@ -1497,22 +1633,29 @@ fn deliver_native(ctx: &Ctx, text: &str, mode: InputMode, x: &X, owner: Option<O
         // The worker still restores the previous clipboard when it settles.
         owner.pasted();
         let _ = ctx.xdotool().type_text(text, &ctx.c("DICTATE_TYPE_DELAY", "4"));
-        send_ending(ctx, ending);
-        return Ok(());
+        send_ending_native(ctx, x, ending);
+        return Ok((destination, ending));
     }
     ctx.mark("clipboard_verified");
-    let _ = ctx.xdotool().send_paste(chord, &ctx.c("DICTATE_PASTE_KEY_DELAY", "0.012"), ctx.timing_tsv());
-    send_ending(ctx, ending);
+    send_paste_native(ctx, x, chord);
+    send_ending_native(ctx, x, ending);
     owner.pasted();
-    Ok(())
+    Ok((destination, ending))
 }
 
 /// The tools engine (`DICTATE_PASTE_ENGINE=tools`, and the fallback):
 /// copyq or xclip and xdotool processes for every step.
-fn deliver_tools(ctx: &Ctx, text: &str, mode: InputMode, saved: Option<(ProcessClipboard, String)>) {
+fn deliver_tools(
+    ctx: &Ctx,
+    text: &str,
+    mode: InputMode,
+    saved: Option<(ProcessClipboard, String)>,
+    need_destination: bool,
+) -> (Option<target::DraftTarget>, Ending) {
     let cls = ctx.xdotool().active_window_class();
     ctx.mark("window_class_read");
-    let ending = ending_for(ctx, ctx.xdotool().active_window_pid());
+    let window_pid = ctx.xdotool().active_window_pid();
+    let (destination, ending) = resolve_target_and_ending(ctx, window_pid, need_destination);
     let joined = ending.apply(text);
     let text = joined.as_str();
     match delivery::select_action(mode, &cls, &ctx.c("DICTATE_TERMINALS", delivery::DEFAULT_TERMINALS)) {
@@ -1536,14 +1679,14 @@ fn deliver_tools(ctx: &Ctx, text: &str, mode: InputMode, saved: Option<(ProcessC
             if clip.set(text).is_err() {
                 let _ = ctx.xdotool().type_text(text, &ctx.c("DICTATE_TYPE_DELAY", "4"));
                 send_ending(ctx, ending);
-                return;
+                return (destination, ending);
             }
             ctx.mark("clipboard_set");
             if !delivery::wait_clipboard(|| clip.get(), text, 10) {
                 append_log(&ctx.log, "note: clipboard not ready, typing instead");
                 let _ = ctx.xdotool().type_text(text, &ctx.c("DICTATE_TYPE_DELAY", "4"));
                 send_ending(ctx, ending);
-                return;
+                return (destination, ending);
             }
             ctx.mark("clipboard_verified");
             let _ = ctx.xdotool().send_paste(chord, &ctx.c("DICTATE_PASTE_KEY_DELAY", "0.012"), ctx.timing_tsv());
@@ -1560,6 +1703,7 @@ fn deliver_tools(ctx: &Ctx, text: &str, mode: InputMode, saved: Option<(ProcessC
             }
         }
     }
+    (destination, ending)
 }
 
 /// Hidden `dictate paste-bench`: `runs` deliveries of `text` (numbered) to
@@ -1577,7 +1721,7 @@ pub fn cmd_paste_bench(ctx: &Ctx, text: &str, runs: usize, work_ms: u64, gap_ms:
         // Stands in for recognition, which the prefetch overlaps.
         std::thread::sleep(std::time::Duration::from_millis(work_ms));
         ctx.mark("text_ready");
-        deliver_with(ctx, &format!("{text} {run}"), Some(prefetch));
+        let _ = deliver_with(ctx, &format!("{text} {run}"), Some(prefetch), false);
         ctx.mark("delivery_returned");
         let marks = release_marks(ctx);
         let at = |e: &str| marks.iter().find(|(n, _)| n == e).map(|(_, t)| *t);
@@ -1621,9 +1765,16 @@ pub fn cmd_retry(ctx: &Ctx, id: Option<&str>) -> Result<()> {
         notify(ctx, "\u{1f4cb} recovered dictation", &text,
             ctx.c("DICTATE_OSD_DONE_MS", "1000").parse().unwrap_or(1000));
     } else {
-        let destination = crate::learn::focused_target().ok();
-        deliver(ctx, &text);
-        record_learning_delivery(ctx, &entry, &text, destination, true);
+        let outcome = deliver_with(ctx, &text, None, true);
+        record_learning_delivery(
+            ctx,
+            &entry,
+            &text,
+            outcome.destination,
+            outcome.ending,
+            outcome.x.as_ref(),
+            true,
+        );
     }
     println!("retried {}", entry.file_name().and_then(|n| n.to_str()).unwrap_or("?"));
     Ok(())

@@ -73,6 +73,7 @@ pub fn known_keys() -> HashSet<&'static str> {
         "DICTATE_PREVIEW_STOP",
         "DICTATE_PREVIEW_TERMS",
         "DICTATE_PW",
+        "DICTATE_REPO_TERMS",
         "DICTATE_SERVER",
         "DICTATE_STREAM",
         "DICTATE_STREAM_GATE",
@@ -431,5 +432,20 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.get("DICTATE_PREVIEW_MAX_LAG_MS"), Some("1000"));
         assert_eq!(cfg.get("DICTATE_EARLY_CORRECT"), Some("0"));
+    }
+
+    #[test]
+    fn accepts_repo_terms_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("c.toml");
+        std::fs::write(&path, "DICTATE_REPO_TERMS = false\n").unwrap();
+        let cfg = load_from_env(&env_with_tmp(
+            tmp.path(),
+            [],
+            Some(path.to_str().unwrap()),
+        ))
+        .unwrap();
+        assert_eq!(cfg.get("DICTATE_REPO_TERMS"), Some("0"));
+        assert!(known_keys().contains("DICTATE_REPO_TERMS"));
     }
 }
