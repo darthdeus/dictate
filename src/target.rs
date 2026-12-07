@@ -98,10 +98,20 @@ pub fn tmux_pane_path(window_pid: u32) -> Option<PathBuf> {
 
 /// The active pane ID (`%42`) of the tmux client under `window_pid`.
 pub fn active_tmux_pane(window_pid: u32) -> Option<String> {
-    client_fields(window_pid, "#{pane_id}")?
-        .into_iter()
-        .next()
-        .filter(|s| !s.is_empty())
+    active_tmux_pane_and_command(window_pid).map(|(pane, _)| pane)
+}
+
+/// Active pane ID and current command of the tmux client under `window_pid`
+/// in a single `tmux list-clients` call.
+pub fn active_tmux_pane_and_command(window_pid: u32) -> Option<(String, String)> {
+    let fields = client_fields(window_pid, "#{pane_id}\t#{pane_current_command}")?;
+    let [pane, cmd] = fields.as_slice() else {
+        return None;
+    };
+    if pane.is_empty() {
+        return None;
+    }
+    Some((pane.clone(), cmd.clone()))
 }
 
 /// Snapshot of the focused window (and active tmux pane, if any) captured on

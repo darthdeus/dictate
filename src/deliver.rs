@@ -341,12 +341,18 @@ fn deliver_targeted_inner(
             if let Ok(x) = x_res {
                 let cur_win = x.active_window_id();
                 if let Some(pane) = target.tmux_pane.as_deref().filter(|s| !s.is_empty()) {
-                    let moved_away = if cur_win != Some(target.window_id) {
-                        true
+                    let cur_pane_cmd = if cur_win == Some(target.window_id) {
+                        let cur_win_pid = target
+                            .window_pid
+                            .or_else(|| x.window_class_and_pid(target.window_id).1);
+                        cur_win_pid.and_then(target::active_tmux_pane_and_command)
                     } else {
-                        let cur_win_pid = x.window_class_and_pid(target.window_id).1;
-                        cur_win_pid.and_then(target::active_tmux_pane).as_deref() != Some(pane)
+                        None
                     };
+                    let moved_away = cur_pane_cmd
+                        .as_ref()
+                        .map(|(p, _)| p.as_str())
+                        != Some(pane);
                     if moved_away {
                         let alive = target.tmux_pane_pid.is_some_and(|ppid| {
                             target::tmux_pane_alive(
@@ -407,11 +413,36 @@ fn deliver_targeted_inner(
                             };
                         }
                     }
-                    // Focus did not move away: reuse X and run normal fast path.
-                    return deliver_to_focused(ctx, text, mode, Some(x), p, need_destination);
+                    // Focus did not move away: reuse X and the verified pane/command
+                    // metadata to avoid a duplicate X11 + /proc + tmux roundtrip.
+                    let cur_cmd = cur_pane_cmd.as_ref().map(|(_, c)| c.as_str());
+                    let same_cmd = cur_cmd == target.tmux_app.as_deref();
+                    let cached = CachedFocus {
+                        window_class: target.window_class.clone(),
+                        destination: if need_destination && same_cmd {
+                            target.draft_target()
+                        } else {
+                            None
+                        },
+                        ending: ending_for_command(ctx, cur_cmd),
+                    };
+                    return deliver_to_focused(
+                        ctx,
+                        text,
+                        mode,
+                        Some(x),
+                        p,
+                        need_destination,
+                        Some(cached),
+                    );
                 } else {
                     // Non-tmux X11 target.
                     let moved_away = cur_win != Some(target.window_id);
+                    let cached = CachedFocus {
+                        window_class: target.window_class.clone(),
+                        destination: None,
+                        ending: ending_for_command(ctx, None),
+                    };
                     if moved_away {
                         if !x.window_exists(target.window_id) {
                             let _ = ctx.clipboard().set(text);
@@ -440,8 +471,15 @@ fn deliver_targeted_inner(
                                 copied_fallback: true,
                             };
                         }
-                        let mut outcome =
-                            deliver_to_focused(ctx, text, mode, Some(x), p, need_destination);
+                        let mut outcome = deliver_to_focused(
+                            ctx,
+                            text,
+                            mode,
+                            Some(x),
+                            p,
+                            need_destination,
+                            Some(cached),
+                        );
                         outcome.status_label = (!target.label.is_empty())
                             .then(|| format!("Pasted \u{b7} {}", target.label));
                         std::thread::sleep(Duration::from_millis(60));
@@ -454,16 +492,32 @@ fn deliver_targeted_inner(
                         }
                         return outcome;
                     }
-                    // Focus did not move away: reuse X and run normal fast path.
-                    return deliver_to_focused(ctx, text, mode, Some(x), p, need_destination);
+                    // Focus did not move away: reuse X and cached non-tmux metadata.
+                    return deliver_to_focused(
+                        ctx,
+                        text,
+                        mode,
+                        Some(x),
+                        p,
+                        need_destination,
+                        Some(cached),
+                    );
                 }
             }
         }
     }
 
-    let outcome = deliver_to_focused(ctx, text, mode, None, p, need_destination);
+    let outcome = deliver_to_focused(ctx, text, mode, None, p, need_destination, None);
     drop(ticket);
     outcome
+}
+
+/// Focused-window metadata already verified by `deliver_targeted_inner`, so
+/// `deliver_native` does not re-query X11, `/proc`, and `tmux list-clients`.
+struct CachedFocus {
+    window_class: String,
+    destination: Option<target::DraftTarget>,
+    ending: Ending,
 }
 
 fn deliver_to_focused(
@@ -473,13 +527,19 @@ fn deliver_to_focused(
     mut existing_x: Option<X>,
     p: DeliveryPrefetch,
     need_destination: bool,
+    mut cached: Option<CachedFocus>,
 ) -> DeliveryOutcome {
     if mode == InputMode::Type {
-        let window_pid = existing_x
-            .as_ref()
-            .and_then(X::active_window_pid)
-            .or_else(|| ctx.xdotool().active_window_pid());
-        let (destination, ending) = resolve_target_and_ending(ctx, window_pid, need_destination);
+        let (destination, ending) = match cached.take() {
+            Some(c) => (c.destination, c.ending),
+            None => {
+                let window_pid = existing_x
+                    .as_ref()
+                    .and_then(X::active_window_pid)
+                    .or_else(|| ctx.xdotool().active_window_pid());
+                resolve_target_and_ending(ctx, window_pid, need_destination)
+            }
+        };
         let _ = ctx.xdotool().type_text(&ending.apply(text), &ctx.c("DICTATE_TYPE_DELAY", "4"));
         send_ending(ctx, ending);
         return DeliveryOutcome {
@@ -499,7 +559,7 @@ fn deliver_to_focused(
             },
         };
         match x {
-            Ok(x) => match deliver_native(ctx, text, mode, &x, p.owner, need_destination) {
+            Ok(x) => match deliver_native(ctx, text, mode, &x, p.owner, need_destination, cached.take()) {
                 Ok((destination, ending)) => {
                     return DeliveryOutcome {
                         destination,
@@ -678,10 +738,20 @@ fn deliver_native(
     x: &X,
     owner: Option<OwnerWorker>,
     need_destination: bool,
+    cached: Option<CachedFocus>,
 ) -> Result<(Option<target::DraftTarget>, Ending)> {
-    let (cls, window_pid) = x.active_window_class_and_pid();
-    ctx.mark("window_class_read");
-    let (destination, ending) = resolve_target_and_ending(ctx, window_pid, need_destination);
+    let (cls, destination, ending) = match cached {
+        Some(c) => {
+            ctx.mark("window_class_read");
+            (c.window_class, c.destination, c.ending)
+        }
+        None => {
+            let (cls, window_pid) = x.active_window_class_and_pid();
+            ctx.mark("window_class_read");
+            let (destination, ending) = resolve_target_and_ending(ctx, window_pid, need_destination);
+            (cls, destination, ending)
+        }
+    };
     let joined = ending.apply(text);
     let text = joined.as_str();
     let chord = match delivery::select_action(mode, &cls, &ctx.c("DICTATE_TERMINALS", delivery::DEFAULT_TERMINALS)) {

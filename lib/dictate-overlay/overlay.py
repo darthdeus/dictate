@@ -210,6 +210,7 @@ class Overlay(Gtk.Window):
         self.timer_id = None
         self.timer_ms = None
         self._in_timer = False
+        self._last_offset = None
         self._monitor = None
         self._attach_monitor()
         GLib.idle_add(self._initial_tick)
@@ -238,9 +239,32 @@ class Overlay(Gtk.Window):
         if triggered and keep:
             self._sync_timer()
 
+    def _is_animating(self):
+        if not self.get_visible():
+            return False
+        phase = self.state.get("phase", "recording")
+        if phase in ("recording", "processing"):
+            return True
+        now = time.monotonic()
+        remaining = self.state.get("expires", 0) - time.time()
+        if not self.motion:
+            return remaining <= 0.05
+        return (now - self.born) < 0.25 or remaining < 0.22
+
     def _desired_interval_ms(self):
-        if self.get_visible() or (self.grid is not None and self.grid.get_visible()):
+        if self.grid is not None and self.grid.get_visible():
             return 33
+        if self.get_visible():
+            if self._is_animating():
+                return 33
+            remaining = self.state.get("expires", 0) - time.time()
+            # Sleep until the exit animation (or 1 s max to keep raised).
+            until_exit = max(0.033, remaining - 0.18 if self.motion else remaining)
+            return int(max(33, min(1000, until_exit * 1000)))
+        if self._monitor is not None:
+            if self.idle_exit_secs > 0:
+                return int(max(250, min(1000, self.idle_exit_secs * 250)))
+            return 2000
         return 250
 
     def _sync_timer(self):
@@ -419,6 +443,7 @@ class Overlay(Gtk.Window):
 
     def tick(self):
         now = time.monotonic()
+        state_updated = False
         try:
             st = self.path.stat()
             stamp = (st.st_mtime_ns, st.st_ino, st.st_size)
@@ -426,6 +451,7 @@ class Overlay(Gtk.Window):
                 state = json.loads(self.path.read_text())
                 self.stamp = stamp
                 if state["expires"] > time.time():
+                    state_updated = True
                     was_recording = self.state.get("phase") == "recording"
                     previous = self.state if self.get_visible() else {}
                     state = next_state(previous, state)
@@ -443,6 +469,7 @@ class Overlay(Gtk.Window):
                         self.hide()
                     if not self.get_visible():
                         self.born = now
+                        self._last_offset = None
                         self.position()
                         self.fit_text(reset=True)
                         self.show_all()
@@ -454,19 +481,27 @@ class Overlay(Gtk.Window):
             remaining = self.state.get("expires", 0) - time.time()
             if remaining <= 0:
                 self.hide()
+                self._last_offset = None
                 self.last_seen = now
             else:
+                phase = self.state.get("phase", "recording")
                 age = now-self.born
                 offset = -18 * max(0, 1-age/0.22)**3
                 if remaining < 0.16:
                     offset = 12 * (1-remaining/0.16)**2
-                if self.motion:
-                    self.move(self.x, self.y+round(offset))
-                self.sample_audio()
-                self.area.queue_draw()
+                rounded_offset = round(offset)
+                if self.motion and rounded_offset != self._last_offset:
+                    self.move(self.x, self.y + rounded_offset)
+                    self._last_offset = rounded_offset
+                if phase in ("recording", "processing"):
+                    self.sample_audio()
+                    self.area.queue_draw()
+                elif state_updated or (self.motion and (age < 0.25 or remaining < 0.22)):
+                    self.area.queue_draw()
                 # Keep above newly mapped windows without changing input focus.
-                if self.frame % 30 == 0:
-                    self.get_window().raise_()
+                if state_updated or phase not in ("recording", "processing") or self.frame % 30 == 0:
+                    if self.get_window() is not None:
+                        self.get_window().raise_()
                 self.frame += 1
         elif self.idle_exit_secs > 0 and now-self.last_seen > self.idle_exit_secs:
             Gtk.main_quit()

@@ -787,7 +787,9 @@ fn finish_stop(
     let started = started.trim().to_string();
     // Best-effort like bash: transcription/delivery proceed even when the
     // archive fails; only the entry-gated status updates are skipped.
-    let entry = ctx.history.archive_audio(&ctx.paths.wav, "captured",
+    // Pruning is deferred until after delivery so scanning thousands of
+    // history directories never delays Whisper.
+    let entry = ctx.history.archive_audio_unpruned(&ctx.paths.wav, "captured",
         &[("started", started.as_str()),
           ("engine", ctx.c("DICTATE_ENGINE", "whisper").as_str()),
           ("mic", ctx.mic().as_str()),
@@ -895,6 +897,7 @@ fn finish_stop(
     }
     if let Some(e) = &entry {
         spawn_shadow(ctx, e);
+        let _ = ctx.history.prune();
     }
     Ok(())
 }
@@ -1032,8 +1035,12 @@ fn notify_done(ctx: &Ctx, label: &str, raw: &str, text: &str, entry: Option<&Pat
     }
     parts.push(format!("audio\t{audio_secs:.1}\ts"));
     // Progress towards a real fine-tuning run (~3 h of labelled audio).
-    let (total, labelled) =
-        crate::history::training_audio(&ctx.history.dir, &ctx.state_dir().join("bench"));
+    let (total, labelled) = crate::history::training_audio_cached(
+        &ctx.paths.rundir,
+        &ctx.history.dir,
+        &ctx.state_dir().join("bench"),
+        if entry.is_some() { audio_secs } else { 0.0 },
+    );
     parts.push(format!("all audio\t{:.2}\th", total / 3600.0));
     parts.push(format!("labelled\t{:.2} / 3\th", labelled / 3600.0));
     crate::usage::record_dictation(&ctx.state_dir(), &crate::usage::Dictation {
@@ -1207,7 +1214,18 @@ pub(crate) fn transcribe_to_text(ctx: &Ctx, wav: &Path, entry: Option<&Path>, mo
             text: fixed,
             via: via.unwrap_or_else(|| "pause pass".into()),
         })),
-        None => pass.correct(&text),
+        None => {
+            if entry.is_some() && !cfg!(test) && ctx.c("DICTATE_CORRECT", "0") == "1" {
+                let timeout = std::time::Duration::from_secs_f64(
+                    ctx.c("DICTATE_CORRECT_TIMEOUT", "5").parse().unwrap_or(5.0),
+                );
+                let recent = ctx.recent_context.borrow();
+                daemon::request_correct(&ctx.paths, &text, &ctx.terms(), &recent, timeout)
+                    .or_else(|| pass.correct(&text))
+            } else {
+                pass.correct(&text)
+            }
+        }
     };
     if let Some(corrected) = corrected {
         *ctx.corrected_by.borrow_mut() = Some(match &corrected {

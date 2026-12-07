@@ -30,6 +30,8 @@ if (( reload_all )); then
     candidates=(whisper-server.service "${candidates[@]}")
 fi
 
+overlay_script=$PWD/lib/dictate-overlay/overlay.py
+
 collect_outdated_units() {
     local unit pid
     units=()
@@ -41,8 +43,21 @@ collect_outdated_units() {
     done
 }
 
+collect_outdated_overlays() {
+    local pid
+    overlays=()
+    [[ -f $overlay_script ]] || return 0
+    while IFS= read -r pid; do
+        [[ $pid =~ ^[1-9][0-9]*$ && -d /proc/$pid ]] || continue
+        if (( reload_all )) || [[ $overlay_script -nt /proc/$pid ]]; then
+            overlays+=("$pid")
+        fi
+    done < <(pgrep -u "$UID" -f 'lib/dictate-overlay/overlay\.py' || true)
+}
+
 collect_outdated_units
-if (( ${#units[@]} == 0 )); then
+collect_outdated_overlays
+if (( ${#units[@]} == 0 && ${#overlays[@]} == 0 )); then
     exit 0
 fi
 
@@ -77,6 +92,10 @@ if [[ ! -x $binary || ! $binary -ef $HOME/.local/bin/dictate ]]; then
 fi
 
 collect_outdated_units
+collect_outdated_overlays
 if (( ${#units[@]} > 0 )); then
     systemctl --user try-restart "${units[@]}"
+fi
+if (( ${#overlays[@]} > 0 )); then
+    kill "${overlays[@]}" 2>/dev/null || true
 fi

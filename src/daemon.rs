@@ -70,6 +70,70 @@ pub fn request(paths: &Paths, line: &str) -> Option<String> {
     Some(reply.trim().to_string())
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CorrectReq {
+    text: String,
+    terms: String,
+    #[serde(default)]
+    recent_context: Vec<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CorrectReply {
+    #[serde(default)]
+    ok: Option<crate::correct::Corrected>,
+    #[serde(default)]
+    err: Option<String>,
+}
+
+/// Asks the resident daemon to run LLM correction over its warm HTTP/TLS
+/// connection pool. Returns `None` if the daemon is unavailable (or an older
+/// build that does not understand `correct`), so the caller falls back to
+/// running `Corrector` in-process.
+pub fn request_correct(
+    paths: &Paths,
+    text: &str,
+    terms: &str,
+    recent_context: &[String],
+    timeout: Duration,
+) -> Option<Result<crate::correct::Corrected>> {
+    let payload = serde_json::to_string(&CorrectReq {
+        text: text.to_string(),
+        terms: terms.to_string(),
+        recent_context: recent_context.to_vec(),
+    })
+    .ok()?;
+    let mut s = UnixStream::connect(socket_path(paths)).ok()?;
+    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = s.set_read_timeout(Some(timeout.saturating_add(Duration::from_secs(5))));
+    writeln!(s, "correct {payload}").ok()?;
+    let mut reply = String::new();
+    BufReader::new(s).read_line(&mut reply).ok()?;
+    let parsed: CorrectReply = serde_json::from_str(reply.trim()).ok()?;
+    if let Some(c) = parsed.ok {
+        return Some(Ok(c));
+    }
+    parsed.err.map(|e| Err(anyhow::anyhow!("{e}")))
+}
+
+fn handle_correct_request(mut conn: UnixStream, ctx: Ctx, req: CorrectReq) {
+    let meter = crate::usage::Meter::new(&ctx.state_dir(), &ctx.cfg, "final");
+    let res = crate::correct::Corrector::from_config(&ctx.cfg, &req.terms)
+        .map(|c| crate::correct::Corrector {
+            meter: Some(meter),
+            recent_context: req.recent_context,
+            ..c
+        })
+        .and_then(|c| c.correct_via(&req.text));
+    let reply = match res {
+        Ok(c) => CorrectReply { ok: Some(c), err: None },
+        Err(e) => CorrectReply { ok: None, err: Some(format!("{e:#}")) },
+    };
+    if let Ok(json) = serde_json::to_string(&reply) {
+        let _ = writeln!(conn, "{json}");
+    }
+}
+
 fn stream_model(ctx: &Ctx) -> String {
     ctx.cfg.get("DICTATE_STREAM_MODEL").map(str::to_string).unwrap_or_else(|| {
         let home = std::env::var("HOME").unwrap_or_default();
@@ -149,7 +213,36 @@ pub fn run(load_ctx: &dyn Fn() -> Result<Ctx>) -> Result<()> {
         if BufReader::new(&conn).read_line(&mut line).is_err() {
             continue;
         }
-        let reply = match line.trim() {
+        let trimmed = line.trim();
+        if let Some(payload) = trimmed.strip_prefix("correct ") {
+            match serde_json::from_str::<CorrectReq>(payload) {
+                Ok(req) => match load_ctx() {
+                    Ok(c) => {
+                        std::thread::spawn(move || handle_correct_request(conn, c, req));
+                        continue;
+                    }
+                    Err(e) => {
+                        if let Ok(json) = serde_json::to_string(&CorrectReply {
+                            ok: None,
+                            err: Some(format!("{e:#}")),
+                        }) {
+                            let _ = writeln!(conn, "{json}");
+                        }
+                        continue;
+                    }
+                },
+                Err(e) => {
+                    if let Ok(json) = serde_json::to_string(&CorrectReply {
+                        ok: None,
+                        err: Some(format!("invalid correct request: {e}")),
+                    }) {
+                        let _ = writeln!(conn, "{json}");
+                    }
+                    continue;
+                }
+            }
+        }
+        let reply = match trimmed {
             "start" if recording.is_some() => "busy".to_string(),
             "start" => {
                 let s = session.take().expect("the session is home while idle");
@@ -1506,5 +1599,57 @@ mod tests {
         assert_eq!(e.corrected.as_deref(), Some("s2"));
         assert_eq!(e.corrected_by.as_deref(), Some("correct"));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn request_correct_roundtrip_and_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = ctx_with(tmp.path(), "", 0, &[]);
+        // No socket -> None (caller falls back to local Corrector).
+        assert!(request_correct(&c.paths, "hi", "Rust", &[], Duration::from_secs(1)).is_none());
+
+        // Mock socket replying with CorrectReply JSON.
+        let sock = socket_path(&c.paths);
+        let listener = UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            for idx in 0..2 {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&conn).read_line(&mut line).unwrap();
+                let payload = line.trim().strip_prefix("correct ").unwrap();
+                let req: CorrectReq = serde_json::from_str(payload).unwrap();
+                assert_eq!(req.terms, "Rust");
+                if idx == 0 {
+                    assert_eq!(req.recent_context, vec!["prev"]);
+                    let reply = CorrectReply {
+                        ok: Some(crate::correct::Corrected {
+                            text: format!("{}!", req.text),
+                            via: "groq".into(),
+                        }),
+                        err: None,
+                    };
+                    writeln!(conn, "{}", serde_json::to_string(&reply).unwrap()).unwrap();
+                } else {
+                    // Simulate older daemon replying unknown request -> client returns None.
+                    writeln!(conn, "error unknown request").unwrap();
+                }
+            }
+        });
+
+        let ok = request_correct(
+            &c.paths,
+            "hello",
+            "Rust",
+            &["prev".to_string()],
+            Duration::from_secs(2),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ok.text, "hello!");
+        assert_eq!(ok.via, "groq");
+
+        let fallback = request_correct(&c.paths, "hello", "Rust", &[], Duration::from_secs(2));
+        assert!(fallback.is_none());
+        server.join().unwrap();
     }
 }

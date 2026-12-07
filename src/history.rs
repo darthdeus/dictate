@@ -176,6 +176,21 @@ impl HistoryStore {
         status: &str,
         extra_details: &[(&str, &str)],
     ) -> Result<Option<PathBuf>> {
+        let entry = self.archive_audio_unpruned(audio, status, extra_details)?;
+        if entry.is_some() {
+            let _ = self.prune();
+        }
+        Ok(entry)
+    }
+
+    /// Same as [`Self::archive_audio`], without calling [`Self::prune`] so
+    /// hot paths (`stop`) can defer directory pruning until after delivery.
+    pub fn archive_audio_unpruned(
+        &self,
+        audio: &Path,
+        status: &str,
+        extra_details: &[(&str, &str)],
+    ) -> Result<Option<PathBuf>> {
         if !self.enabled {
             return Ok(None);
         }
@@ -203,7 +218,6 @@ impl HistoryStore {
         fs::write(tmp.join("details"), details)?;
         let entry = self.dir.join(&id);
         fs::rename(&tmp, &entry)?;
-        let _ = self.prune();
         Ok(Some(entry))
     }
 
@@ -248,27 +262,37 @@ impl HistoryStore {
         let _ = fs::write(entry.join(name), format!("{text}\n"));
     }
 
-    /// Enforce age + count bounds. Failures are non-fatal (bash warns).
+    /// Enforce age + count bounds in a single directory scan. Failures are
+    /// non-fatal (bash warns).
     pub fn prune(&self) -> Result<()> {
         if !self.enabled || !self.dir.is_dir() {
             return Ok(());
         }
+        if self.max_days == 0 && self.max_entries == 0 {
+            return Ok(());
+        }
+        let entries = self.entries()?;
+        let mut kept = Vec::with_capacity(entries.len());
         if self.max_days > 0 {
             let cutoff = std::time::SystemTime::now()
-                - std::time::Duration::from_secs(self.max_days * 86400);
-            for e in self.entries()? {
-                if let Ok(md) = fs::metadata(&e) {
-                    if let Ok(mtime) = md.modified() {
-                        if mtime < cutoff {
-                            let _ = fs::remove_dir_all(&e);
-                        }
-                    }
+                .checked_sub(std::time::Duration::from_secs(self.max_days.saturating_mul(86400)));
+            for e in entries {
+                let expired = cutoff.is_some_and(|cut| {
+                    fs::metadata(&e)
+                        .and_then(|md| md.modified())
+                        .is_ok_and(|mtime| mtime < cut)
+                });
+                if expired {
+                    let _ = fs::remove_dir_all(&e);
+                } else {
+                    kept.push(e);
                 }
             }
+        } else {
+            kept = entries;
         }
         if self.max_entries > 0 {
-            let entries = self.entries()?;
-            for old in entries.iter().skip(self.max_entries) {
+            for old in kept.iter().skip(self.max_entries) {
                 let _ = fs::remove_dir_all(old);
             }
         }
@@ -295,9 +319,70 @@ fn is_entry_name(n: &str) -> bool {
             .all(|(_, c)| c.is_ascii_digit())
 }
 
-/// Local `date` output (bash uses the `date` binary everywhere for stamps).
-/// Falls back to UTC computation when `date` is unavailable.
+/// In-process local `(YYYY-MM-DD_HH-MM-SS, YYYY-MM-DDTHH:MM:SS±HH:MM)` via
+/// `localtime_r` on 64-bit Linux, avoiding two `/bin/date` subprocess spawns
+/// per dictation.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn local_now_in_process() -> Option<(String, String)> {
+    use std::ffi::{c_char, c_int, c_long};
+    #[repr(C)]
+    struct Tm {
+        tm_sec: c_int,
+        tm_min: c_int,
+        tm_hour: c_int,
+        tm_mday: c_int,
+        tm_mon: c_int,
+        tm_year: c_int,
+        tm_wday: c_int,
+        tm_yday: c_int,
+        tm_isdst: c_int,
+        tm_gmtoff: c_long,
+        tm_zone: *const c_char,
+    }
+    unsafe extern "C" {
+        fn tzset();
+        fn localtime_r(timep: *const c_long, result: *mut Tm) -> *mut Tm;
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as c_long;
+    let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
+    unsafe {
+        tzset();
+        if localtime_r(&secs, tm.as_mut_ptr()).is_null() {
+            return None;
+        }
+    }
+    let tm = unsafe { tm.assume_init() };
+    let year = tm.tm_year + 1900;
+    let mon = tm.tm_mon + 1;
+    let day = tm.tm_mday;
+    let hour = tm.tm_hour;
+    let min = tm.tm_min;
+    let sec = tm.tm_sec;
+    let off = tm.tm_gmtoff;
+    let sign = if off < 0 { '-' } else { '+' };
+    let abs_off = off.unsigned_abs();
+    let off_h = abs_off / 3600;
+    let off_m = (abs_off % 3600) / 60;
+    let stamp = format!("{year:04}-{mon:02}-{day:02}_{hour:02}-{min:02}-{sec:02}");
+    let iso = format!(
+        "{year:04}-{mon:02}-{day:02}T{hour:02}:{min:02}:{sec:02}{sign}{off_h:02}:{off_m:02}"
+    );
+    Some((stamp, iso))
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+fn local_now_in_process() -> Option<(String, String)> {
+    None
+}
+
+/// Local `YYYY-MM-DD_HH-MM-SS` stamp (in-process on Linux, `date`/UTC fallback).
 fn local_stamp() -> String {
+    if let Some((stamp, _)) = local_now_in_process() {
+        return stamp;
+    }
     std::process::Command::new("date")
         .arg("+%Y-%m-%d_%H-%M-%S")
         .output()
@@ -308,10 +393,13 @@ fn local_stamp() -> String {
         .unwrap_or_else(chrono_stamp)
 }
 
-/// Local `date --iso-8601=seconds` (bash `date` parity), UTC fallback.
+/// Local ISO-8601 seconds timestamp (in-process on Linux, `date`/UTC fallback).
 /// Shared by history details and the recording start marker so `started=`
 /// and `saved=` never disagree on zone.
 pub fn local_iso_now() -> String {
+    if let Some((_, iso)) = local_now_in_process() {
+        return iso;
+    }
     std::process::Command::new("date")
         .arg("--iso-8601=seconds")
         .output()
@@ -362,6 +450,61 @@ pub fn training_audio(history: &Path, bench: &Path) -> (f64, f64) {
             let s = secs(&wav);
             total += s;
             labelled += s;
+        }
+    }
+    (total, labelled)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TrainingAudioCache {
+    ts: f64,
+    total: f64,
+    labelled: f64,
+}
+
+const TRAINING_CACHE_FILE: &str = "dictate-training-cache.json";
+const TRAINING_CACHE_TTL_SECS: f64 = 300.0;
+
+/// Cached [`training_audio`] for the finished-dictation overlay card: avoids
+/// scanning thousands of history entries on every dictation while keeping the
+/// total accurate by adding `added_secs` between 5-minute full refreshes.
+pub fn training_audio_cached(
+    rundir: &Path,
+    history: &Path,
+    bench: &Path,
+    added_secs: f64,
+) -> (f64, f64) {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let cache_path = rundir.join(TRAINING_CACHE_FILE);
+    if let Ok(bytes) = fs::read(&cache_path) {
+        if let Ok(mut cached) = serde_json::from_slice::<TrainingAudioCache>(&bytes) {
+            if now >= cached.ts && (now - cached.ts) < TRAINING_CACHE_TTL_SECS && cached.total > 0.0
+            {
+                if added_secs > 0.0 {
+                    cached.total += added_secs;
+                    if let Ok(json) = serde_json::to_vec(&cached) {
+                        let tmp = rundir.join(format!(
+                            ".{TRAINING_CACHE_FILE}.{}.tmp",
+                            std::process::id()
+                        ));
+                        if fs::write(&tmp, &json).is_ok() {
+                            let _ = fs::rename(&tmp, &cache_path);
+                        }
+                    }
+                }
+                return (cached.total, cached.labelled);
+            }
+        }
+    }
+    let (total, labelled) = training_audio(history, bench);
+    let cache = TrainingAudioCache { ts: now, total, labelled };
+    if let Ok(json) = serde_json::to_vec(&cache) {
+        let tmp = rundir.join(format!(".{TRAINING_CACHE_FILE}.{}.tmp", std::process::id()));
+        if fs::write(&tmp, &json).is_ok() {
+            let _ = fs::rename(&tmp, &cache_path);
         }
     }
     (total, labelled)
@@ -536,5 +679,33 @@ mod tests {
         // Disabled store archives nothing.
         let off = HistoryStore { dir: dir.clone(), enabled: false, max_days: 30, max_entries: 200 };
         assert!(off.archive_audio(&wav, "captured", &[]).unwrap().is_none());
+    }
+
+    #[test]
+    fn in_process_local_timestamps_match_format() {
+        let stamp = local_stamp();
+        assert!(is_entry_name(&format!("{stamp}-1")), "bad stamp: {stamp}");
+        let iso = local_iso_now();
+        assert!(iso.len() >= 25, "bad iso: {iso}");
+        assert_eq!(&iso[10..11], "T");
+        assert!(iso[19..].starts_with('+') || iso[19..].starts_with('-'), "missing tz offset: {iso}");
+    }
+
+    #[test]
+    fn training_audio_cache_avoids_rescan_and_increments() {
+        let (t, s) = store();
+        let wav =
+            |p: &Path, secs: u64| fs::write(p, vec![0u8; 44 + 32000 * secs as usize]).unwrap();
+        wav(&s.dir.join("2026-09-10_10-00-00-1/audio.wav"), 10);
+        let bench = t.path().join("bench");
+        let rundir = t.path().join("run");
+        fs::create_dir_all(&rundir).unwrap();
+        let (tot1, lab1) = training_audio_cached(&rundir, &s.dir, &bench, 0.0);
+        assert!((tot1 - 10.0).abs() < 1e-6);
+        assert!((lab1 - 0.0).abs() < 1e-6);
+        // Second call uses cache + adds delta without rescanning.
+        let (tot2, lab2) = training_audio_cached(&rundir, &s.dir, &bench, 3.5);
+        assert!((tot2 - 13.5).abs() < 1e-6);
+        assert!((lab2 - 0.0).abs() < 1e-6);
     }
 }

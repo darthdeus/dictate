@@ -107,6 +107,7 @@ pub struct Endpoint {
 }
 
 /// A correction and who made it, for the card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Corrected {
     pub text: String,
     /// The endpoint that answered: `groq`, or OpenRouter's provider (`cerebras`).
@@ -271,18 +272,32 @@ impl Corrector {
     }
 
     fn request(&self, ep: &Endpoint, body: serde_json::Value) -> Result<serde_json::Value> {
-        Ok(ureq::post(&ep.url)
-            .timeout(self.timeout)
-            .set("Authorization", &format!("Bearer {}", ep.key))
-            .send_json(body)
-            .map_err(|e| {
-                if let ureq::Error::Status(429, r) = &e {
-                    let secs = r.header("retry-after").and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(600.0);
-                    self.skip(&ep.api, secs.clamp(1.0, 86400.0));
+        for attempt in 0..2 {
+            let res = shared_agent()
+                .post(&ep.url)
+                .timeout(self.timeout)
+                .set("Authorization", &format!("Bearer {}", ep.key))
+                .send_json(body.clone());
+            match res {
+                Ok(r) => return Ok(r.into_json()?),
+                // A pooled keep-alive socket closed by the peer while idle fails
+                // immediately with Io on POST; ureq drops it from the pool, so one
+                // retry opens a fresh connection cleanly.
+                Err(ureq::Error::Transport(ref t))
+                    if attempt == 0 && t.kind() == ureq::ErrorKind::Io =>
+                {
+                    continue;
                 }
-                describe(e, self.timeout)
-            })?
-            .into_json()?)
+                Err(e) => {
+                    if let ureq::Error::Status(429, r) = &e {
+                        let secs = r.header("retry-after").and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(600.0);
+                        self.skip(&ep.api, secs.clamp(1.0, 86400.0));
+                    }
+                    return Err(describe(e, self.timeout));
+                }
+            }
+        }
+        unreachable!()
     }
 
     /// For `dictate doctor`: per endpoint, whether its key works and (on
@@ -532,6 +547,16 @@ fn load_recent_context_at(
         texts.drain(..drain_end);
     }
     texts
+}
+
+fn shared_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .max_idle_connections(8)
+            .max_idle_connections_per_host(4)
+            .build()
+    })
 }
 
 /// A failed request as one log-safe line: the body says why (bad model,

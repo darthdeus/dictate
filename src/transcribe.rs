@@ -177,19 +177,40 @@ pub fn post_whisper_inference(
     body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
 
     let url = format!("{}/inference", server.trim_end_matches('/'));
-    let agent = ureq::AgentBuilder::new()
-        .timeout_connect(std::time::Duration::from_secs(2))
-        .timeout(std::time::Duration::from_secs(120))
-        .build();
-    let resp = agent
-        .post(&url)
-        .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
-        .send_bytes(&body)
-        .context("dictate: whisper-server request failed")?;
-    let resp_text = resp
-        .into_string()
-        .context("dictate: bad whisper-server response")?;
-    parse_inference_text(&resp_text)
+    let content_type = format!("multipart/form-data; boundary={boundary}");
+    for attempt in 0..2 {
+        match whisper_http_agent()
+            .post(&url)
+            .set("Content-Type", &content_type)
+            .send_bytes(&body)
+        {
+            Ok(resp) => {
+                let resp_text = resp
+                    .into_string()
+                    .context("dictate: bad whisper-server response")?;
+                return parse_inference_text(&resp_text);
+            }
+            Err(ureq::Error::Transport(ref t))
+                if attempt == 0 && t.kind() == ureq::ErrorKind::Io =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e).context("dictate: whisper-server request failed"),
+        }
+    }
+    unreachable!()
+}
+
+fn whisper_http_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_secs(2))
+            .timeout(std::time::Duration::from_secs(120))
+            .max_idle_connections(4)
+            .max_idle_connections_per_host(4)
+            .build()
+    })
 }
 
 /// Full whisper path: server first, CLI fallback on any failure.
