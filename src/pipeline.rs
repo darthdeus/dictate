@@ -220,13 +220,17 @@ fn default_model_file(name: &str) -> String {
 }
 
 fn uid_string() -> String {
-    std::env::var("UID").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| {
-        std::process::Command::new("id")
-            .args(["-u"])
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_else(|_| "0".into())
-    })
+    if let Some(uid) = std::env::var("UID").ok().filter(|s| !s.is_empty()) {
+        return uid;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let Ok(meta) = std::fs::metadata("/proc/self") {
+            return meta.uid().to_string();
+        }
+    }
+    "0".into()
 }
 
 pub(crate) fn overlay_state_path(rundir: &Path) -> PathBuf {
@@ -517,11 +521,13 @@ pub fn server_up(server: &str) -> bool {
     if server.is_empty() {
         return false;
     }
-    std::process::Command::new("curl")
-        .args(["-s", "--max-time", "1", "-o", "/dev/null", &format!("{server}/")])
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let url = format!("{}/", server.trim_end_matches('/'));
+    matches!(
+        ureq::get(&url)
+            .timeout(std::time::Duration::from_secs(1))
+            .call(),
+        Ok(_) | Err(ureq::Error::Status(_, _))
+    )
 }
 
 /// One timestamped line per `stop` in the log: each stage's time since the
@@ -2700,8 +2706,33 @@ mod tests {
 
     #[test]
     fn uid_and_overlay_path_sane() {
-        assert!(!uid_string().is_empty());
+        let uid = uid_string();
+        assert!(!uid.is_empty());
+        assert!(uid.chars().all(|c| c.is_ascii_digit()), "{uid}");
         assert!(overlay_state_path(Path::new("/tmp")).ends_with("state.json"));
+    }
+
+    #[test]
+    fn server_up_checks_http_liveness_in_process() {
+        use std::io::{Read, Write};
+        assert!(!server_up(""));
+
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        assert!(!server_up(&closed_url));
+
+        for status in ["200 OK", "404 Not Found"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            std::thread::spawn(move || {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 512];
+                let _ = conn.read(&mut buf);
+                let _ = write!(conn, "HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+            });
+            assert!(server_up(&url), "expected server_up true for {status}");
+        }
     }
 
     #[test]

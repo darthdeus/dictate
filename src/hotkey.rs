@@ -36,7 +36,7 @@
 use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 use x11rb::connection::{Connection, RequestConnection as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _, KeyEventFlags, XIEventMask};
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, KeyButMask, Mapping, Window};
@@ -54,7 +54,7 @@ enum Action {
     /// Move in the focused terminal's tmux, in this process so a fast knob
     /// turn's steps stay in order.
     Nav(Nav),
-    /// `xdotool key <chord>` on press.
+    /// Send `<chord>` via XTest (falling back to `xdotool key --clearmodifiers`).
     Key(String),
     /// While held, keys use their `DICTATE_HOTKEYS_LAYER2` binding, and the
     /// overlay shows them.
@@ -355,7 +355,7 @@ pub fn run() -> Result<()> {
                             crate::target::navigate(pid, nav);
                         }
                     }
-                    Action::Key(chord) => spawn("xdotool".as_ref(), &["key", "--clearmodifiers", chord]),
+                    Action::Key(chord) => send_key_chord(chord.clone()),
                 }
                 if !matches!(action, Action::Talk { .. }) {
                     log(e.detail, action.name(), level as u8, None);
@@ -438,6 +438,26 @@ fn shift_held(conn: &impl Connection, root: Window) -> bool {
         .ok()
         .and_then(|c| c.reply().ok())
         .is_some_and(|r| r.mask.contains(KeyButMask::SHIFT))
+}
+
+/// Sends a key chord via XTest on a worker thread so the XInput2 loop never
+/// blocks; falls back to `xdotool` if XTest or chord parsing fails.
+fn send_key_chord(chord: String) {
+    std::thread::spawn(move || {
+        let sent = crate::x11::X::connect()
+            .and_then(|x| x.send_keys(&[chord.as_str()], Duration::from_millis(8)));
+        if sent.is_ok() {
+            return;
+        }
+        if let Err(e) = Command::new("xdotool")
+            .args(["key", "--clearmodifiers", &chord])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .status()
+        {
+            eprintln!("dictate hotkey: key --clearmodifiers {chord}: {e}");
+        }
+    });
 }
 
 /// Runs `exe <args>` like a hotkey daemon would, reaped off-thread so the

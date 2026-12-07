@@ -9,9 +9,9 @@ use std::collections::HashSet;
 /// Default stock-hallucination blocklist (lowercased, punctuation stripped).
 pub const DEFAULT_NOISE_PHRASES: &str = "you|thank you|thanks|thanks for watching|thank you for watching|bye|goodbye|okay|so|uh|um|hmm|mm|ah|oh|please subscribe|subtitles by the amaraorg community|amaraorg";
 
-/// Rewrite sentence-initial capitals to lowercase and `. ` to ` ... `,
-/// preserving glossary words (`prompt`), `I`/`I'm`, internal caps
-/// (`SvelteKit`, `NixOS`) and all-caps words.
+/// Rewrite sentence-initial capitals to lowercase, `et cetera` to `etc`, and
+/// `. ` to ` ... `, preserving glossary words (`prompt`), `I`/`I'm`, internal
+/// caps (`SvelteKit`, `NixOS`) and all-caps words.
 pub fn restyle(text: &str, enabled: bool, prompt: &str) -> String {
     if !enabled {
         return text.to_string();
@@ -24,12 +24,89 @@ pub fn restyle(text: &str, enabled: bool, prompt: &str) -> String {
     // Collapse whitespace first (matches `tr -s` + python split/join).
     let collapsed: Vec<String> = text.split_whitespace().map(str::to_string).collect();
     let mut out = collapsed.join(" ");
+    // Normalize spoken "et cetera" to "etc" (or "Etc" when originally
+    // capitalized so `lowercase_initials` handles sentence starts naturally).
+    out = replace_et_cetera(&out);
     // Lowercase sentence-initial words: start or after `. `, `? `, `! `.
     out = lowercase_initials(&out, &keep);
     // Sentence-separating periods become " ... " (only with trailing space,
     // so "itch.io" and "3.5" are safe). Final period is dropped.
     out = replace_sentence_periods(&out);
     out.trim().to_string()
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn replace_et_cetera(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut prev_word = false;
+    while i < text.len() {
+        let matched = if prev_word {
+            None
+        } else {
+            match_et_cetera(text, i)
+        };
+        if let Some((end, capitalized)) = matched {
+            out.push_str(if capitalized { "Etc" } else { "etc" });
+            i = end;
+            prev_word = true;
+            continue;
+        }
+        let c = text[i..].chars().next().unwrap();
+        out.push(c);
+        prev_word = is_word_char(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
+/// Match whole-phrase `et cetera` (case-insensitive, allowing multiple spaces
+/// or an optional hyphen between the words) starting at byte index `start`.
+fn match_et_cetera(text: &str, start: usize) -> Option<(usize, bool)> {
+    let rest = &text[start..];
+    let et = rest.get(..2)?;
+    if !et.eq_ignore_ascii_case("et") {
+        return None;
+    }
+    let capitalized = et.as_bytes()[0] == b'E';
+    let mut pos = start + 2;
+
+    let sep_start = pos;
+    while let Some(c) = text[pos..].chars().next() {
+        if c.is_whitespace() {
+            pos += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let mut has_sep = pos > sep_start;
+    if text[pos..].starts_with('-') {
+        pos += 1;
+        has_sep = true;
+        while let Some(c) = text[pos..].chars().next() {
+            if c.is_whitespace() {
+                pos += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+    if !has_sep {
+        return None;
+    }
+
+    let cetera = text.get(pos..pos + 6)?;
+    if !cetera.eq_ignore_ascii_case("cetera") {
+        return None;
+    }
+    let end = pos + 6;
+    if text[end..].chars().next().is_some_and(is_word_char) {
+        return None;
+    }
+    Some((end, capitalized))
 }
 
 fn is_simple_capitalized(word: &str) -> bool {
@@ -162,14 +239,21 @@ pub fn normalize_noise(text: &str) -> String {
         .join(" ")
 }
 
+fn has_ere_meta(pattern: &str) -> bool {
+    pattern.contains(['.', '*', '+', '?', '[', ']', '(', ')', '{', '}', '^', '$', '\\'])
+}
+
 /// True when the transcript is empty or whole-string matches the noise
-/// blocklist. `DICTATE_NOISE` is an ERE (bash `grep -qxE`), so matching goes
-/// through `grep` itself; only when `grep` is unavailable do we fall back to
-/// exact-alternative comparison.
+/// blocklist. Plain `a|b|c` lists (including `DEFAULT_NOISE_PHRASES`) match
+/// in-process; patterns containing ERE metacharacters fall through to
+/// `grep -qxE` (with exact-alternative fallback if `grep` is unavailable).
 pub fn is_noise(text: &str, blocklist_ere: &str) -> bool {
     let norm = normalize_noise(text);
     if norm.is_empty() {
         return true;
+    }
+    if !has_ere_meta(blocklist_ere) {
+        return blocklist_ere.split('|').any(|p| p.trim() == norm);
     }
     match grep_whole_match(&norm, blocklist_ere) {
         Some(matched) => matched,
@@ -298,6 +382,17 @@ mod tests {
     }
 
     #[test]
+    fn noise_literal_fast_path_and_ere_fallback() {
+        assert!(!has_ere_meta(DEFAULT_NOISE_PHRASES));
+        assert!(has_ere_meta("um+"));
+        assert!(has_ere_meta("foo.*"));
+        assert!(is_noise("Thanks for watching!", DEFAULT_NOISE_PHRASES));
+        assert!(is_noise("hmm...", DEFAULT_NOISE_PHRASES));
+        assert!(is_noise("Beta Gamma!", "alpha| beta gamma |delta"));
+        assert!(!is_noise("beta", "alpha| beta gamma |delta"));
+    }
+
+    #[test]
     fn noise_honors_ere_when_grep_exists() {
         let _exec_guard = crate::FAKE_EXEC_LOCK.lock().unwrap();
         if !crate::doctor::lookup_in_path("grep") {
@@ -305,6 +400,10 @@ mod tests {
         }
         assert!(is_noise("foobar", "foo.*"));
         assert!(!is_noise("baz", "foo.*"));
+        assert!(is_noise("um", "um+"));
+        assert!(is_noise("ummmm!", "um+"));
+        assert!(!is_noise("u", "um+"));
+        assert!(!is_noise("ummm okay", "um+"));
         // Transcript metacharacters are literal subjects, not patterns.
         assert!(!is_noise("a+b", "a"));
     }
@@ -315,5 +414,63 @@ mod tests {
             clean_whisper_text("  hello [music] (laughs)\nworld  "),
             "hello world"
         );
+    }
+
+    #[test]
+    fn et_cetera_basic_and_periods() {
+        assert_eq!(
+            restyle("foo, et cetera. Next", true, ""),
+            "foo, etc ... next"
+        );
+        assert_eq!(restyle("foo, et cetera.", true, ""), "foo, etc");
+        assert_eq!(restyle("Et cetera.", true, ""), "etc");
+        assert_eq!(
+            restyle("and et cetera, right?", true, ""),
+            "and etc, right?"
+        );
+        assert_eq!(restyle("foo, et cetera...", true, ""), "foo, etc...");
+    }
+
+    #[test]
+    fn et_cetera_casing_spacing_and_hyphen() {
+        assert_eq!(restyle("et   cetera", true, ""), "etc");
+        assert_eq!(replace_et_cetera("et   cetera"), "etc");
+        assert_eq!(restyle("et-cetera", true, ""), "etc");
+        assert_eq!(restyle("Et-cetera.", true, ""), "etc");
+        assert_eq!(restyle("et - cetera", true, ""), "etc");
+        assert_eq!(restyle("ET CETERA.", true, ""), "etc");
+        assert_eq!(restyle("Et Cetera.", true, ""), "etc");
+        assert_eq!(restyle("Hello. Et cetera.", true, ""), "hello ... etc");
+        assert_eq!(restyle("Hello? Et cetera!", true, ""), "hello? etc!");
+        assert_eq!(restyle("Et cetera.", true, "Etc"), "Etc");
+        assert_eq!(restyle("et cetera et cetera", true, ""), "etc etc");
+        assert_eq!(restyle("(et cetera)", true, ""), "(etc)");
+        assert_eq!(
+            restyle("česky — et cetera — hotovo.", true, ""),
+            "česky — etc — hotovo"
+        );
+        let styled = restyle("foo, et cetera. Next", true, "");
+        assert_eq!(restyle(&styled, true, ""), styled);
+    }
+
+    #[test]
+    fn et_cetera_leaves_substrings_and_disabled_untouched() {
+        for case in [
+            "quiet cetera",
+            "sweet-cetera",
+            "et ceteras",
+            "et ceterafoo",
+            "foo_et cetera",
+            "et cetera_bar",
+            "et cetera2",
+            "etcetera",
+        ] {
+            assert_eq!(restyle(case, true, ""), case, "{case}");
+        }
+        assert_eq!(
+            restyle("foo, et cetera. Next", false, ""),
+            "foo, et cetera. Next"
+        );
+        assert_eq!(restyle("Et cetera.", false, ""), "Et cetera.");
     }
 }

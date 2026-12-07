@@ -100,7 +100,7 @@ pub fn audio_minutes(state_dir: &Path, purpose: &str) -> f64 {
 /// Dollars spent on a dictation's own requests (pause passes and the final
 /// pass, not the shadow label made after it) since `since`.
 pub fn dictation_usd(state_dir: &Path, since: f64) -> f64 {
-    read(&state_dir.join("usage.jsonl"), since, |c: &ApiCall| c.ts)
+    read_tail(&state_dir.join("usage.jsonl"), 64 * 1024, since, |c: &ApiCall| c.ts)
         .iter()
         .filter(|c: &&ApiCall| c.purpose == "early" || c.purpose == "final")
         .map(|c| c.usd)
@@ -215,6 +215,41 @@ fn read<T: for<'de> Deserialize<'de>>(file: &Path, since: f64, ts: impl Fn(&T) -
         .collect()
 }
 
+/// Reads at most the last `max_bytes` of `file`, skipping the first (likely
+/// truncated) line when seeking past byte 0, and keeps rows with `ts >= since`.
+fn read_tail<T: for<'de> Deserialize<'de>>(
+    file: &Path,
+    max_bytes: u64,
+    since: f64,
+    ts: impl Fn(&T) -> f64,
+) -> Vec<T> {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(file) else {
+        return Vec::new();
+    };
+    let Ok(len) = f.metadata().map(|m| m.len()) else {
+        return Vec::new();
+    };
+    let start = len.saturating_sub(max_bytes);
+    if start > 0 && f.seek(SeekFrom::Start(start)).is_err() {
+        return Vec::new();
+    }
+    let mut buf = Vec::new();
+    if f.read_to_end(&mut buf).is_err() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let body = if start > 0 {
+        text.split_once('\n').map_or("", |(_, rest)| rest)
+    } else {
+        &text
+    };
+    body.lines()
+        .filter_map(|l| serde_json::from_str(l).ok())
+        .filter(|r| ts(r) >= since)
+        .collect()
+}
+
 fn pct(mut v: Vec<f64>, p: f64) -> Option<f64> {
     if v.is_empty() {
         return None;
@@ -302,5 +337,62 @@ mod tests {
         assert!(s.contains("elevenlabs scribe_v2"), "{s}");
         assert!(s.contains("1 dictations"), "{s}");
         assert!(s.contains("x "), "{s}");
+    }
+
+    #[test]
+    fn dictation_usd_reads_tail_for_large_usage_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("usage.jsonl");
+        let old = ApiCall {
+            ts: 1000.0,
+            purpose: "final".into(),
+            api: "elevenlabs".into(),
+            model: "scribe_v2".into(),
+            audio_secs: 10.0,
+            ms: 250.0,
+            ok: true,
+            usd: 1.25,
+            ..Default::default()
+        };
+        let old_line = serde_json::to_string(&old).unwrap();
+        let mut content = String::with_capacity(80 * 1024);
+        while content.len() <= 72 * 1024 {
+            content.push_str(&old_line);
+            content.push('\n');
+        }
+        std::fs::write(&path, &content).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > 70 * 1024);
+
+        // Append two recent dictation calls plus a shadow call (excluded).
+        append(&path, &ApiCall {
+            ts: 2000.0,
+            purpose: "early".into(),
+            api: "elevenlabs".into(),
+            model: "scribe_v2".into(),
+            ok: true,
+            usd: 0.0015,
+            ..Default::default()
+        });
+        append(&path, &ApiCall {
+            ts: 2005.0,
+            purpose: "final".into(),
+            api: "groq".into(),
+            model: "qwen".into(),
+            ok: true,
+            usd: 0.0025,
+            ..Default::default()
+        });
+        append(&path, &ApiCall {
+            ts: 2006.0,
+            purpose: "shadow".into(),
+            api: "elevenlabs".into(),
+            model: "scribe_v2".into(),
+            ok: true,
+            usd: 0.50,
+            ..Default::default()
+        });
+
+        let got = dictation_usd(dir.path(), 2000.0);
+        assert!((got - 0.004).abs() < 1e-9, "got {got}");
     }
 }

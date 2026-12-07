@@ -122,19 +122,96 @@ pub fn whisper_cli_args(cfg: &WhisperConfig, wav: &Path) -> Vec<String> {
     a
 }
 
+/// Sends `wav` directly to `whisper-server`'s `/inference` endpoint as
+/// RFC 7578 `multipart/form-data` (avoiding a `curl` subprocess) and parses
+/// the `.text` field from the JSON response.
+///
+/// `language` and `prompt` are written verbatim into multipart form fields, so
+/// `@`-leading values are always transmitted literally.
+pub fn post_whisper_inference(
+    server: &str,
+    wav: &Path,
+    language: &str,
+    prompt: &str,
+) -> Result<String> {
+    let wav_bytes =
+        std::fs::read(wav).with_context(|| format!("dictate: cannot read {}", wav.display()))?;
+    let filename = wav
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("audio.wav")
+        .replace(['"', '\r', '\n'], "_");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let boundary = format!("----dictate-{}-{nanos:x}", std::process::id());
+
+    let mut body = Vec::with_capacity(wav_bytes.len() + 512 + language.len() + prompt.len());
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\n\
+             Content-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(&wav_bytes);
+    body.extend_from_slice(b"\r\n");
+
+    let mut add_field = |name: &str, value: &str| {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\n\
+                 Content-Disposition: form-data; name=\"{name}\"\r\n\r\n\
+                 {value}\r\n"
+            )
+            .as_bytes(),
+        );
+    };
+    add_field("response_format", "json");
+    add_field("language", language);
+    add_field("prompt", prompt);
+    add_field("temperature", "0.0");
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+    let url = format!("{}/inference", server.trim_end_matches('/'));
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(std::time::Duration::from_secs(2))
+        .timeout(std::time::Duration::from_secs(120))
+        .build();
+    let resp = agent
+        .post(&url)
+        .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+        .send_bytes(&body)
+        .context("dictate: whisper-server request failed")?;
+    let resp_text = resp
+        .into_string()
+        .context("dictate: bad whisper-server response")?;
+    parse_inference_text(&resp_text)
+}
+
 /// Full whisper path: server first, CLI fallback on any failure.
 /// `log: &Path` receives the same `note: ...` lines bash appends to `$LOG`,
 /// plus backend stderr (bash `2>>"$LOG"` on every backend call, so a
 /// "transcription failed" always has its backend message in the log).
 pub fn transcribe_whisper(wav: &Path, cfg: &WhisperConfig, log: &Path) -> Result<String> {
     if !cfg.server.is_empty() {
-        let args = curl_inference_args(&cfg.server, wav, &cfg.language, &cfg.prompt);
-        if let Ok(out) = std::process::Command::new(&cfg.curl_bin).args(&args).output() {
-            append_bytes(log, &out.stderr);
-            if out.status.success() {
-                let body = String::from_utf8_lossy(&out.stdout);
-                if let Ok(text) = parse_inference_text(&body) {
-                    return Ok(text);
+        if cfg.curl_bin == "curl" {
+            match post_whisper_inference(&cfg.server, wav, &cfg.language, &cfg.prompt) {
+                Ok(text) => return Ok(text),
+                Err(e) => append_line(log, &format!("whisper-server: {e:#}")),
+            }
+        } else {
+            let args = curl_inference_args(&cfg.server, wav, &cfg.language, &cfg.prompt);
+            if let Ok(out) = std::process::Command::new(&cfg.curl_bin).args(&args).output() {
+                append_bytes(log, &out.stderr);
+                if out.status.success() {
+                    let body = String::from_utf8_lossy(&out.stdout);
+                    if let Ok(text) = parse_inference_text(&body) {
+                        return Ok(text);
+                    }
                 }
             }
         }
@@ -283,5 +360,201 @@ mod tests {
         cfg.whisper_bin = cli;
         let text = transcribe_whisper(Path::new("f.wav"), &cfg, &tmp.path().join("log")).unwrap();
         assert_eq!(text.trim(), "direct");
+    }
+
+    /// Reads a complete HTTP/1.1 request (headers + `Content-Length` body) as raw bytes.
+    fn read_http_request(conn: &mut std::net::TcpStream) -> Vec<u8> {
+        use std::io::Read;
+        let mut data = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") {
+                let headers = String::from_utf8_lossy(&data[..end]);
+                let len = headers
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        if k.eq_ignore_ascii_case("content-length") {
+                            v.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                if data.len() >= end + 4 + len {
+                    data.truncate(end + 4 + len);
+                    return data;
+                }
+            }
+            match conn.read(&mut buf) {
+                Ok(0) | Err(_) => return data,
+                Ok(n) => data.extend_from_slice(&buf[..n]),
+            }
+        }
+    }
+
+    fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+
+    #[test]
+    fn post_whisper_inference_sends_multipart_and_parses_text() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let wav_path = tmp.path().join("clip.wav");
+        let wav_bytes = b"RIFF\x00\x01\x02\xffWAVEfmt \x10\x00\x00\x00data";
+        std::fs::write(&wav_path, wav_bytes).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let server_url = format!("http://{}/", listener.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let req = read_http_request(&mut conn);
+            tx.send(req).unwrap();
+            let resp_body = r#"{"text":"hello from whisper-server"}"#;
+            let _ = write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+        });
+
+        let prompt = "@not-a-file;type=text/plain, $(literal) caf\u{e9}";
+        let text = post_whisper_inference(&server_url, &wav_path, "en", prompt).unwrap();
+        assert_eq!(text, "hello from whisper-server");
+
+        let raw = rx.recv().unwrap();
+        let header_end = find_subslice(&raw, b"\r\n\r\n").unwrap();
+        let headers = String::from_utf8_lossy(&raw[..header_end]);
+        let body = &raw[header_end + 4..];
+
+        assert!(headers.starts_with("POST /inference HTTP/1.1\r\n"), "{headers}");
+        let boundary = headers
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                if k.eq_ignore_ascii_case("content-type") {
+                    v.split("boundary=").nth(1).map(|b| b.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .expect("missing multipart boundary");
+
+        let delim = format!("--{boundary}").into_bytes();
+        let mut parts: Vec<&[u8]> = Vec::new();
+        let mut rest = body;
+        while let Some(pos) = find_subslice(rest, &delim) {
+            let after = &rest[pos + delim.len()..];
+            if after.starts_with(b"--") {
+                break;
+            }
+            let after = after.strip_prefix(b"\r\n").unwrap_or(after);
+            let Some(next_pos) = find_subslice(after, &delim) else {
+                break;
+            };
+            let part = after[..next_pos].strip_suffix(b"\r\n").unwrap_or(&after[..next_pos]);
+            parts.push(part);
+            rest = &after[next_pos..];
+        }
+
+        let mut fields = std::collections::HashMap::<String, Vec<u8>>::new();
+        let mut file_header = String::new();
+        for part in parts {
+            let sep = find_subslice(part, b"\r\n\r\n").unwrap();
+            let ph = String::from_utf8_lossy(&part[..sep]).into_owned();
+            let pv = &part[sep + 4..];
+            let name = ph
+                .split("name=\"")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+                .unwrap()
+                .to_string();
+            if name == "file" {
+                file_header = ph;
+            }
+            fields.insert(name, pv.to_vec());
+        }
+
+        assert!(file_header.contains("filename=\"clip.wav\""), "{file_header}");
+        assert!(file_header.contains("Content-Type: audio/wav"), "{file_header}");
+        assert_eq!(fields.get("file").map(Vec::as_slice), Some(wav_bytes.as_slice()));
+        assert_eq!(fields.get("response_format").map(Vec::as_slice), Some(b"json".as_slice()));
+        assert_eq!(fields.get("language").map(Vec::as_slice), Some(b"en".as_slice()));
+        assert_eq!(fields.get("prompt").map(Vec::as_slice), Some(prompt.as_bytes()));
+        assert_eq!(fields.get("temperature").map(Vec::as_slice), Some(b"0.0".as_slice()));
+    }
+
+    #[test]
+    fn in_process_http_success_and_error_fallback() {
+        use std::io::Write;
+        let _exec_guard = crate::FAKE_EXEC_LOCK.lock().unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let wav_path = tmp.path().join("audio.wav");
+        std::fs::write(&wav_path, b"RIFFfakewav").unwrap();
+
+        // 1. Success over in-process HTTP skips whisper-cli.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            read_http_request(&mut conn);
+            let body = r#"{"text":"native http ok"}"#;
+            let _ = write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        let cli_fail = fake_bin(tmp.path(), "whisper-fail", "#!/bin/sh\necho NO; exit 3\n");
+        let mut cfg = WhisperConfig::new(&url, "m.bin", "auto", "p", 4);
+        cfg.whisper_bin = cli_fail;
+        let log = tmp.path().join("ok.log");
+        assert_eq!(transcribe_whisper(&wav_path, &cfg, &log).unwrap(), "native http ok");
+
+        // 2. Bad JSON response (missing .text) falls back to whisper-cli and logs note.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            read_http_request(&mut conn);
+            let body = r#"{"error":"boom"}"#;
+            let _ = write!(
+                conn,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        let cli_ok = fake_bin(tmp.path(), "whisper-ok", "#!/bin/sh\necho fallback-cli\n");
+        let mut cfg = WhisperConfig::new(&url, "m.bin", "auto", "p", 4);
+        cfg.whisper_bin = cli_ok.clone();
+        let log = tmp.path().join("bad.log");
+        assert_eq!(transcribe_whisper(&wav_path, &cfg, &log).unwrap().trim(), "fallback-cli");
+        assert!(std::fs::read_to_string(&log).unwrap().contains("using whisper-cli"));
+
+        // 3. HTTP 500 falls back to whisper-cli.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            read_http_request(&mut conn);
+            let _ = write!(conn, "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n");
+        });
+        let mut cfg = WhisperConfig::new(&url, "m.bin", "auto", "p", 4);
+        cfg.whisper_bin = cli_ok.clone();
+        let log = tmp.path().join("err500.log");
+        assert_eq!(transcribe_whisper(&wav_path, &cfg, &log).unwrap().trim(), "fallback-cli");
+        assert!(std::fs::read_to_string(&log).unwrap().contains("using whisper-cli"));
+
+        // 4. Unreachable server falls back to whisper-cli.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_url = format!("http://{}", closed.local_addr().unwrap());
+        drop(closed);
+        let mut cfg = WhisperConfig::new(&closed_url, "m.bin", "auto", "p", 4);
+        cfg.whisper_bin = cli_ok;
+        let log = tmp.path().join("closed.log");
+        assert_eq!(transcribe_whisper(&wav_path, &cfg, &log).unwrap().trim(), "fallback-cli");
+        assert!(std::fs::read_to_string(&log).unwrap().contains("using whisper-cli"));
     }
 }
