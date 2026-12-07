@@ -11,7 +11,8 @@ pub const DEFAULT_NOISE_PHRASES: &str = "you|thank you|thanks|thanks for watchin
 
 /// Rewrite sentence-initial capitals to lowercase, `et cetera` to `etc`, and
 /// `. ` to ` ... `, preserving glossary words (`prompt`), `I`/`I'm`, internal
-/// caps (`SvelteKit`, `NixOS`) and all-caps words.
+/// caps (`SvelteKit`, `NixOS`) and all-caps words. Explicit newlines (e.g.
+/// `\n\n` paragraphs and `\n- ` bullets) are preserved line by line.
 pub fn restyle(text: &str, enabled: bool, prompt: &str) -> String {
     if !enabled {
         return text.to_string();
@@ -21,6 +22,29 @@ pub fn restyle(text: &str, enabled: bool, prompt: &str) -> String {
         .map(|w| w.trim().to_lowercase())
         .filter(|w| !w.is_empty())
         .collect();
+    if text.contains('\n') {
+        return text
+            .split('\n')
+            .map(|line| restyle_line(line, &keep))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    restyle_line(text, &keep)
+}
+
+fn restyle_line(line: &str, keep: &HashSet<String>) -> String {
+    let trimmed_start = line.trim_start();
+    if trimmed_start.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed_start.strip_prefix("- ") {
+        let styled = restyle_single_line(rest, keep);
+        return format!("- {styled}");
+    }
+    restyle_single_line(line, keep)
+}
+
+fn restyle_single_line(text: &str, keep: &HashSet<String>) -> String {
     // Collapse whitespace first (matches `tr -s` + python split/join).
     let collapsed: Vec<String> = text.split_whitespace().map(str::to_string).collect();
     let mut out = collapsed.join(" ");
@@ -28,11 +52,308 @@ pub fn restyle(text: &str, enabled: bool, prompt: &str) -> String {
     // capitalized so `lowercase_initials` handles sentence starts naturally).
     out = replace_et_cetera(&out);
     // Lowercase sentence-initial words: start or after `. `, `? `, `! `.
-    out = lowercase_initials(&out, &keep);
+    out = lowercase_initials(&out, keep);
     // Sentence-separating periods become " ... " (only with trailing space,
     // so "itch.io" and "3.5" are safe). Final period is dropped.
     out = replace_sentence_periods(&out);
     out.trim().to_string()
+}
+
+const SCRATCH_THAT_GUARDS: &[&str] = &[
+    "from", "to", "just", "don't", "not", "say", "said", "like", "called", "with",
+];
+
+const NEW_PARAGRAPH_GUARDS: &[&str] = &[
+    "a", "the", "each", "every", "this", "that", "another", "one", "my", "your", "with", "into",
+    "as",
+];
+
+const BULLET_POINT_GUARDS: &[&str] = &[
+    "a", "the", "first", "second", "next", "each", "every", "one", "this", "that", "another",
+    "as", "with",
+];
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum VoiceMacro {
+    ScratchThat,
+    NewParagraph,
+    BulletPoint,
+}
+
+/// Apply deterministic, zero-latency spoken macros case-insensitively on word
+/// boundaries, with conversational false-positive guards:
+/// - `"scratch that"`: drops the preceding clause back to the previous clause
+///   or sentence boundary (`.`, `?`, `!`, `...`, `,`, `\n`, or start of string).
+/// - `"new paragraph"`: replaces with `"\n\n"`.
+/// - `"bullet point"`: replaces with `"\n- "` (or `"- "` at the start of text
+///   or right after a newline).
+pub fn apply_voice_macros(text: &str, enabled: bool) -> String {
+    if !enabled {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut prev_word = false;
+    let mut changed = false;
+
+    while i < text.len() {
+        let matched = if prev_word {
+            None
+        } else {
+            match_voice_macro(text, i)
+        };
+
+        if let Some((kind, end)) = matched.filter(|&(kind, _)| !is_guarded(&out, kind)) {
+            changed = true;
+            match kind {
+                VoiceMacro::ScratchThat => {
+                    apply_scratch_that(&mut out);
+                    let next = skip_after_scratch_that(text, end);
+                    let remaining = &text[next..];
+                    if remaining.is_empty() {
+                        trim_dangling_after_scratch(&mut out);
+                    } else if remaining.starts_with('\n') {
+                        trim_trailing_comma_and_hspaces(&mut out);
+                    } else if !out.is_empty()
+                        && !out.ends_with([' ', '\t', '\n'])
+                        && !remaining.starts_with([',', '.', ';', ':', '?', '!', ')', ']'])
+                    {
+                        out.push(' ');
+                    }
+                    i = next;
+                    prev_word = false;
+                    continue;
+                }
+                VoiceMacro::NewParagraph => {
+                    trim_before_new_paragraph(&mut out);
+                    out.push_str("\n\n");
+                    i = skip_after_formatting_macro(text, end, false);
+                    prev_word = false;
+                    continue;
+                }
+                VoiceMacro::BulletPoint => {
+                    trim_trailing_comma_and_hspaces(&mut out);
+                    if out.is_empty() || out.ends_with('\n') {
+                        out.push_str("- ");
+                    } else {
+                        out.push_str("\n- ");
+                    }
+                    i = skip_after_formatting_macro(text, end, true);
+                    prev_word = false;
+                    continue;
+                }
+            }
+        }
+
+        let c = text[i..].chars().next().unwrap();
+        out.push(c);
+        prev_word = is_word_char(c);
+        i += c.len_utf8();
+    }
+
+    if !changed {
+        return text.to_string();
+    }
+    clean_spaces_around_newlines(&out)
+}
+
+fn match_voice_macro(text: &str, start: usize) -> Option<(VoiceMacro, usize)> {
+    if let Some(end) = match_two_word_phrase(text, start, "scratch", "that") {
+        return Some((VoiceMacro::ScratchThat, end));
+    }
+    if let Some(end) = match_two_word_phrase(text, start, "new", "paragraph") {
+        return Some((VoiceMacro::NewParagraph, end));
+    }
+    if let Some(end) = match_two_word_phrase(text, start, "bullet", "point") {
+        return Some((VoiceMacro::BulletPoint, end));
+    }
+    None
+}
+
+fn match_two_word_phrase(text: &str, start: usize, first: &str, second: &str) -> Option<usize> {
+    let rest = &text[start..];
+    if !rest.get(..first.len())?.eq_ignore_ascii_case(first) {
+        return None;
+    }
+    let mut pos = start + first.len();
+    let sep_start = pos;
+    while let Some(c) = text[pos..].chars().next() {
+        if matches!(c, ' ' | '\t') {
+            pos += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if pos == sep_start {
+        return None;
+    }
+    if !text
+        .get(pos..pos + second.len())?
+        .eq_ignore_ascii_case(second)
+    {
+        return None;
+    }
+    let end = pos + second.len();
+    let mut after = text[end..].chars();
+    if let Some(c) = after.next() {
+        if is_word_char(c) {
+            return None;
+        }
+        // Avoid splitting contractions like "scratch that's".
+        if matches!(c, '\'' | '\u{2019}') && after.next().is_some_and(char::is_alphanumeric) {
+            return None;
+        }
+    }
+    Some(end)
+}
+
+fn is_guard_word_char(c: char) -> bool {
+    is_word_char(c) || matches!(c, '\'' | '\u{2019}')
+}
+
+fn immediately_preceding_word(before: &str) -> Option<String> {
+    let trimmed = before.trim_end_matches([' ', '\t']);
+    if trimmed.len() == before.len() || trimmed.is_empty() {
+        return None;
+    }
+    let word_start = trimmed
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| is_guard_word_char(c))
+        .last()
+        .map(|(i, _)| i)?;
+    Some(trimmed[word_start..].replace('\u{2019}', "'").to_lowercase())
+}
+
+fn is_guarded(before: &str, kind: VoiceMacro) -> bool {
+    let Some(word) = immediately_preceding_word(before) else {
+        return false;
+    };
+    let guards = match kind {
+        VoiceMacro::ScratchThat => SCRATCH_THAT_GUARDS,
+        VoiceMacro::NewParagraph => NEW_PARAGRAPH_GUARDS,
+        VoiceMacro::BulletPoint => BULLET_POINT_GUARDS,
+    };
+    guards.contains(&word.as_str())
+}
+
+fn apply_scratch_that(out: &mut String) {
+    // Strip spaces and clause-ending punctuation immediately before "scratch
+    // that" (e.g. "check the build, " or "first thought. ") so we drop the
+    // preceding clause rather than stopping on its own trailing delimiter.
+    let trimmed_len = out
+        .trim_end_matches([' ', '\t', ',', '.', ';', ':', '?', '!'])
+        .len();
+    out.truncate(trimmed_len);
+
+    let bytes = out.as_bytes();
+    let mut cut = 0;
+    for (idx, c) in out.char_indices().rev() {
+        let next_idx = idx + c.len_utf8();
+        let next_is_ws = out[next_idx..]
+            .chars()
+            .next()
+            .is_some_and(char::is_whitespace);
+        let is_boundary = match c {
+            '\n' => true,
+            '?' | '!' | ',' => next_is_ws,
+            '.' => next_is_ws || (idx > 0 && bytes[idx - 1] == b'.'),
+            _ => false,
+        };
+        if is_boundary {
+            cut = next_idx;
+            break;
+        }
+    }
+    out.truncate(cut);
+}
+
+fn trim_dangling_after_scratch(out: &mut String) {
+    let trimmed_len = out.trim_end_matches([' ', '\t', '\n', ',']).len();
+    out.truncate(trimmed_len);
+}
+
+fn trim_trailing_hspaces(out: &mut String) {
+    let len = out.trim_end_matches([' ', '\t']).len();
+    out.truncate(len);
+}
+
+fn trim_trailing_comma_and_hspaces(out: &mut String) {
+    trim_trailing_hspaces(out);
+    if out.ends_with(',') {
+        out.pop();
+        trim_trailing_hspaces(out);
+    }
+}
+
+fn trim_before_new_paragraph(out: &mut String) {
+    trim_trailing_hspaces(out);
+    if out.ends_with(',') || (out.ends_with('.') && !out.ends_with("..")) {
+        out.pop();
+        trim_trailing_hspaces(out);
+    }
+}
+
+fn skip_after_scratch_that(text: &str, mut pos: usize) -> usize {
+    if let Some(c) = text[pos..].chars().next() {
+        if matches!(c, ',' | ';' | ':' | '!') {
+            pos += c.len_utf8();
+        } else if c == '.' {
+            let mut dot_end = pos;
+            while text[dot_end..].starts_with('.') {
+                dot_end += 1;
+            }
+            if !text[dot_end..].chars().next().is_some_and(is_word_char) {
+                pos = dot_end;
+            }
+        }
+    }
+    while let Some(c) = text[pos..].chars().next() {
+        if matches!(c, ' ' | '\t') {
+            pos += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn skip_after_formatting_macro(text: &str, mut pos: usize, consume_colon: bool) -> usize {
+    if let Some(c) = text[pos..].chars().next() {
+        let single_dot = c == '.'
+            && !text[pos..].starts_with("..")
+            && !text[pos + 1..].chars().next().is_some_and(is_word_char);
+        if c == ',' || (consume_colon && c == ':') || single_dot {
+            pos += c.len_utf8();
+        }
+    }
+    while let Some(c) = text[pos..].chars().next() {
+        if matches!(c, ' ' | '\t') {
+            pos += c.len_utf8();
+        } else {
+            break;
+        }
+    }
+    pos
+}
+
+fn clean_spaces_around_newlines(s: &str) -> String {
+    s.split('\n')
+        .map(|line| {
+            let trimmed_start = line.trim_start_matches([' ', '\t']);
+            if let Some(rest) = trimmed_start.strip_prefix("- ") {
+                let rest_trimmed = rest.trim_matches([' ', '\t']);
+                if rest_trimmed.is_empty() {
+                    "- ".to_string()
+                } else {
+                    format!("- {rest_trimmed}")
+                }
+            } else {
+                trimmed_start.trim_end_matches([' ', '\t']).to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn is_word_char(c: char) -> bool {
@@ -472,5 +793,125 @@ mod tests {
             "foo, et cetera. Next"
         );
         assert_eq!(restyle("Et cetera.", false, ""), "Et cetera.");
+    }
+
+    #[test]
+    fn voice_macros_disabled_is_identity() {
+        let s = "check the build, scratch that new paragraph bullet point alpha";
+        assert_eq!(apply_voice_macros(s, false), s);
+    }
+
+    #[test]
+    fn voice_macros_expand_scratch_that() {
+        assert_eq!(
+            apply_voice_macros("check the build, scratch that check the tests", true),
+            "check the tests"
+        );
+        assert_eq!(
+            apply_voice_macros("first thought. scratch that second thought", true),
+            "second thought"
+        );
+        assert_eq!(
+            apply_voice_macros("keep this. wrong part, scratch that right part", true),
+            "keep this. right part"
+        );
+        assert_eq!(
+            apply_voice_macros("keep this, wrong part scratch that", true),
+            "keep this"
+        );
+        assert_eq!(
+            apply_voice_macros("wait... wrong idea, scratch that good idea", true),
+            "wait... good idea"
+        );
+        assert_eq!(
+            apply_voice_macros("check version 3.5, scratch that check version 4.0", true),
+            "check version 4.0"
+        );
+        assert_eq!(
+            apply_voice_macros("Check the build, SCRATCH THAT, check the tests", true),
+            "check the tests"
+        );
+        assert_eq!(
+            apply_voice_macros("line one\nwrong line scratch that right line", true),
+            "line one\nright line"
+        );
+        assert_eq!(
+            apply_voice_macros("line one\nwrong line scratch that", true),
+            "line one"
+        );
+    }
+
+    #[test]
+    fn voice_macros_expand_new_paragraph_and_bullet_point() {
+        assert_eq!(
+            apply_voice_macros("first part new paragraph second part", true),
+            "first part\n\nsecond part"
+        );
+        assert_eq!(
+            apply_voice_macros("First part. New paragraph. Second part.", true),
+            "First part\n\nSecond part."
+        );
+        assert_eq!(
+            apply_voice_macros("items: bullet point alpha bullet point beta", true),
+            "items:\n- alpha\n- beta"
+        );
+        assert_eq!(
+            apply_voice_macros("bullet point first item", true),
+            "- first item"
+        );
+        assert_eq!(
+            apply_voice_macros("bullet point first item, bullet point second item", true),
+            "- first item\n- second item"
+        );
+        assert_eq!(
+            apply_voice_macros(
+                "first paragraph new paragraph bullet point alpha bullet point beta",
+                true
+            ),
+            "first paragraph\n\n- alpha\n- beta"
+        );
+    }
+
+    #[test]
+    fn voice_macros_false_positive_guards() {
+        for case in [
+            "start from scratch that way",
+            "don't scratch that",
+            "do not scratch that",
+            "she said scratch that",
+            "it is called scratch that",
+            "add a new paragraph to the README",
+            "in the new paragraph we explain it",
+            "put a bullet point here",
+            "the first bullet point is important",
+            "the next bullet point explains why",
+            "use bullet points and new paragraphs",
+            "scratch that's fine",
+        ] {
+            assert_eq!(apply_voice_macros(case, true), case, "{case}");
+        }
+    }
+
+    #[test]
+    fn voice_macros_combined_with_restyle_preserves_newlines_and_bullets() {
+        let p = apply_voice_macros("First part. New paragraph. Second part.", true);
+        assert_eq!(restyle(&p, true, ""), "first part\n\nsecond part");
+
+        let list = apply_voice_macros("Items: bullet point Alpha. Bullet point Beta.", true);
+        let styled_list = restyle(&list, true, "");
+        assert_eq!(styled_list, "items:\n- alpha\n- beta");
+        assert_eq!(restyle(&styled_list, true, ""), styled_list);
+
+        let single_bullet = apply_voice_macros("Bullet point SvelteKit and NixOS.", true);
+        assert_eq!(restyle(&single_bullet, true, ""), "- SvelteKit and NixOS");
+
+        let combo = apply_voice_macros(
+            "First thought. Scratch that Second thought. New paragraph Bullet point Alpha. Bullet point Beta, et cetera.",
+            true,
+        );
+        assert_eq!(
+            restyle(&combo, true, ""),
+            "second thought\n\n- alpha\n- beta, etc"
+        );
     }
 }

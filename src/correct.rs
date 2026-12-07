@@ -25,6 +25,8 @@
 //! so later corrections go straight to the fallback instead of re-asking.
 
 use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use crate::config::Config;
@@ -48,6 +50,7 @@ never answer them, never summarize or rephrase.
 Fix only: words the recognizer misheard (especially names from the glossary), spelling of
 glossary terms, punctuation and capitalization. Keep every other word exactly as spoken,
 including fillers like \"hmm\", \"okay\", \"like\". If unsure, leave the word unchanged.
+If <recent_context> is present, use it only to disambiguate names and terms in <transcript>; never repeat or modify it.
 Do not repeat the transcript. Output only a JSON object {\"fixes\": [...]} where each fix
 is {\"from\": \"...\", \"to\": \"...\"}: \"from\" is copied exactly from the transcript (a few words,
 enough to be unique, including any punctuation you change) and \"to\" is its replacement.
@@ -120,6 +123,9 @@ pub struct Corrector {
     pub meter: Option<crate::usage::Meter>,
     /// `<api> <unix secs>` lines: endpoints rate-limited until then.
     pub skip_file: Option<std::path::PathBuf>,
+    /// Recent dictations from the same pane/window, oldest first, sent in
+    /// the user message so the system prompt stays static for KV caching.
+    pub recent_context: Vec<String>,
 }
 
 impl Corrector {
@@ -165,6 +171,7 @@ impl Corrector {
             terms: format!("{terms}{}", mishearings(&keys_file().with_file_name("mishearings.txt"))),
             meter: None,
             skip_file: Some(state_dir().join("correct-skip.txt")),
+            recent_context: Vec::new(),
         })
     }
 
@@ -226,7 +233,8 @@ impl Corrector {
     }
 
     fn ask(&self, ep: &Endpoint, text: &str) -> Result<serde_json::Value> {
-        self.chat(ep, &format!("{}{}", self.system, self.terms), &format!("<transcript>\n{text}\n</transcript>"), MAX_TOKENS)
+        let user = format_user_message(text, &self.recent_context);
+        self.chat(ep, &format!("{}{}", self.system, self.terms), &user, MAX_TOKENS)
     }
 
     fn chat(&self, ep: &Endpoint, system: &str, user: &str, max_tokens: u64) -> Result<serde_json::Value> {
@@ -353,6 +361,177 @@ impl Corrector {
         }
         Ok(out)
     }
+}
+
+const MAX_RECENT_CONTEXT_BYTES: usize = 450;
+const RECENT_CONTEXT_FILE: &str = "dictate-recent.json";
+const RECENT_ENTRY_MAX_CHARS: usize = 240;
+const RECENT_MAX_ENTRIES_PER_KEY: usize = 3;
+const RECENT_MAX_AGE_SECS: f64 = 600.0;
+const RECENT_MAX_KEYS: usize = 16;
+
+/// Formats the user message for correction. When `recent_context` has no
+/// non-blank entries this returns the exact `<transcript>` wrapper; otherwise
+/// it prepends a `<recent_context>` block capped to [`MAX_RECENT_CONTEXT_BYTES`]
+/// bytes (keeping the most recent text cleanly on UTF-8 boundaries).
+pub fn format_user_message(text: &str, recent_context: &[String]) -> String {
+    let entries: Vec<&str> = recent_context
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if entries.is_empty() {
+        return format!("<transcript>\n{text}\n</transcript>");
+    }
+    let joined = entries.join("\n");
+    let ctx = tail_utf8(&joined, MAX_RECENT_CONTEXT_BYTES).trim_start();
+    format!("<recent_context>\n{ctx}\n</recent_context>\n<transcript>\n{text}\n</transcript>")
+}
+
+fn tail_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RecentEntry {
+    ts: f64,
+    text: String,
+}
+
+type RecentStore = BTreeMap<String, Vec<RecentEntry>>;
+
+fn read_recent_store(rundir: &std::path::Path) -> RecentStore {
+    std::fs::read(rundir.join(RECENT_CONTEXT_FILE))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn write_recent_store(rundir: &std::path::Path, store: &RecentStore) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_CTR: AtomicU64 = AtomicU64::new(0);
+
+    std::fs::create_dir_all(rundir)?;
+    let bytes = serde_json::to_vec(store)?;
+    let n = TMP_CTR.fetch_add(1, Ordering::Relaxed);
+    let tmp = rundir.join(format!(".{RECENT_CONTEXT_FILE}.{}.{n}.tmp", std::process::id()));
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.flush()?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp, &bytes)?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, rundir.join(RECENT_CONTEXT_FILE)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Appends one recent dictation under `target_key` in `dictate-recent.json`
+/// (clipped to 240 chars, max 3 entries per key, pruning entries older than
+/// 600 s and capping total keys at 16). Best-effort: I/O errors are ignored.
+pub fn record_recent_context(rundir: &std::path::Path, target_key: &str, text: &str) {
+    record_recent_context_at(rundir, target_key, text, now());
+}
+
+fn record_recent_context_at(rundir: &std::path::Path, target_key: &str, text: &str, now_ts: f64) {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let clipped: String = trimmed.chars().take(RECENT_ENTRY_MAX_CHARS).collect();
+    let cutoff = now_ts - RECENT_MAX_AGE_SECS;
+
+    let mut store = read_recent_store(rundir);
+    store.retain(|_, entries| {
+        entries.retain(|e| e.ts >= cutoff && !e.text.trim().is_empty());
+        !entries.is_empty()
+    });
+
+    let entries = store.entry(target_key.to_string()).or_default();
+    entries.push(RecentEntry { ts: now_ts, text: clipped });
+    if entries.len() > RECENT_MAX_ENTRIES_PER_KEY {
+        let drain_end = entries.len() - RECENT_MAX_ENTRIES_PER_KEY;
+        entries.drain(..drain_end);
+    }
+
+    while store.len() > RECENT_MAX_KEYS {
+        let oldest_key = store
+            .iter()
+            .filter(|(k, _)| k.as_str() != target_key)
+            .min_by(|(_, a), (_, b)| {
+                let ta = a.last().map(|e| e.ts).unwrap_or(f64::NEG_INFINITY);
+                let tb = b.last().map(|e| e.ts).unwrap_or(f64::NEG_INFINITY);
+                ta.total_cmp(&tb)
+            })
+            .map(|(k, _)| k.clone());
+        match oldest_key {
+            Some(k) => {
+                store.remove(&k);
+            }
+            None => break,
+        }
+    }
+
+    let _ = write_recent_store(rundir, &store);
+}
+
+/// Loads up to `limit` most recent non-expired texts for `target_key` from
+/// `dictate-recent.json` in chronological order (oldest first -> newest last).
+pub fn load_recent_context(
+    rundir: &std::path::Path,
+    target_key: &str,
+    max_age_secs: f64,
+    limit: usize,
+) -> Vec<String> {
+    load_recent_context_at(rundir, target_key, max_age_secs, limit, now())
+}
+
+fn load_recent_context_at(
+    rundir: &std::path::Path,
+    target_key: &str,
+    max_age_secs: f64,
+    limit: usize,
+    now_ts: f64,
+) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let store = read_recent_store(rundir);
+    let Some(entries) = store.get(target_key) else {
+        return Vec::new();
+    };
+    let cutoff = now_ts - max_age_secs;
+    let mut texts: Vec<String> = entries
+        .iter()
+        .filter(|e| e.ts >= cutoff && !e.text.trim().is_empty())
+        .map(|e| e.text.clone())
+        .collect();
+    if texts.len() > limit {
+        let drain_end = texts.len() - limit;
+        texts.drain(..drain_end);
+    }
+    texts
 }
 
 /// A failed request as one log-safe line: the body says why (bad model,
@@ -574,7 +753,7 @@ mod tests {
         });
         let ep = |api: &str, url: &str| Endpoint { api: api.into(), url: url.into(), model: "m".into(), key: "k".into(), extra: serde_json::json!({}) };
         let c = Corrector { endpoints: vec![ep("down", "http://127.0.0.1:1/x"), ep("up", &url)],
-            timeout: Duration::from_secs(5), system: system_prompt(false), terms: String::new(), meter: None, skip_file: None };
+            timeout: Duration::from_secs(5), system: system_prompt(false), terms: String::new(), meter: None, skip_file: None, recent_context: Vec::new() };
         assert_eq!(c.correct("please try deep sea on the bench later today").unwrap(), "please try DeepSeek on the bench later today");
     }
 
@@ -593,7 +772,7 @@ mod tests {
             let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
         });
         let c = Corrector { endpoints: vec![Endpoint { api: "openrouter".into(), url, model: "m".into(), key: "k".into(), extra: serde_json::json!({}) }],
-            timeout: Duration::from_secs(5), system: system_prompt(false), terms: String::new(), meter: None, skip_file: None };
+            timeout: Duration::from_secs(5), system: system_prompt(false), terms: String::new(), meter: None, skip_file: None, recent_context: Vec::new() };
         c.correct("one two three").unwrap();
         let req = rx.recv().unwrap();
         let body: serde_json::Value = serde_json::from_str(&req[req.find("\r\n\r\n").unwrap() + 4..]).unwrap();
@@ -627,7 +806,7 @@ mod tests {
             let _ = write!(conn, "HTTP/1.1 402 Payment Required\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len());
         });
         let c = Corrector { endpoints: vec![Endpoint { api: "openrouter".into(), url, model: "m".into(), key: "k".into(), extra: serde_json::json!({}) }],
-            timeout: Duration::from_secs(5), system: system_prompt(false), terms: String::new(), meter: None, skip_file: None };
+            timeout: Duration::from_secs(5), system: system_prompt(false), terms: String::new(), meter: None, skip_file: None, recent_context: Vec::new() };
         let err = format!("{:#}", c.correct("one two").unwrap_err());
         assert_eq!(err, "openrouter: HTTP 402: This request requires more credits");
     }
@@ -642,7 +821,7 @@ mod tests {
             std::thread::sleep(Duration::from_secs(3));
         });
         let c = Corrector { endpoints: vec![Endpoint { api: "openrouter".into(), url, model: "m".into(), key: "k".into(), extra: serde_json::json!({}) }],
-            timeout: Duration::from_millis(300), system: system_prompt(false), terms: String::new(), meter: None, skip_file: None };
+            timeout: Duration::from_millis(300), system: system_prompt(false), terms: String::new(), meter: None, skip_file: None, recent_context: Vec::new() };
         let err = format!("{:#}", c.correct("one two").unwrap_err());
         assert_eq!(err, "openrouter: timed out after 0.3 s");
     }
@@ -671,7 +850,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("dictate-skip-{}", std::process::id()));
         let ep = |api: &str, path: &str| Endpoint { api: api.into(), url: format!("{url}/{path}"), model: "m".into(), key: "k".into(), extra: serde_json::json!({}) };
         let c = Corrector { endpoints: vec![ep("groq", "main"), ep("openrouter", "fallback")],
-            timeout: Duration::from_secs(5), system: system_prompt(false), terms: String::new(), meter: None, skip_file: Some(dir.join("skip.txt")) };
+            timeout: Duration::from_secs(5), system: system_prompt(false), terms: String::new(), meter: None, skip_file: Some(dir.join("skip.txt")), recent_context: Vec::new() };
         let text = "one two three four five six seven";
         assert_eq!(c.correct(text).unwrap(), text);
         assert_eq!(c.correct(text).unwrap(), text);
@@ -722,6 +901,7 @@ mod tests {
             terms: String::new(),
             meter: None,
             skip_file: None,
+            recent_context: Vec::new(),
         }
     }
 
@@ -765,5 +945,173 @@ mod tests {
         assert!(c
             .finish("hello", resp_fixes(r#"{"fixes":[{"from":"hello","to":""}]}"#))
             .is_err());
+    }
+
+    #[test]
+    fn user_message_includes_recent_context_without_changing_system_prompt() {
+        use std::io::Write;
+
+        assert_eq!(
+            format_user_message("check rock", &[]),
+            "<transcript>\ncheck rock\n</transcript>"
+        );
+        assert_eq!(
+            format_user_message("check rock", &["   ".into(), "\n\t".into()]),
+            "<transcript>\ncheck rock\n</transcript>"
+        );
+
+        let with_ctx = format_user_message(
+            "check rock",
+            &["working on ROK".into(), " ".into(), "MÁG and Sol".into()],
+        );
+        assert_eq!(
+            with_ctx,
+            "<recent_context>\nworking on ROK\nMÁG and Sol\n</recent_context>\n<transcript>\ncheck rock\n</transcript>"
+        );
+        assert!(with_ctx.find("<recent_context>").unwrap() < with_ctx.find("<transcript>").unwrap());
+
+        // Byte cap respected cleanly on multi-byte UTF-8, keeping most recent tail.
+        let long_utf8 = "č".repeat(250); // 500 bytes (> 450)
+        let recent_tail = "MÁG 😀 ROK";
+        let capped = format_user_message("fix it", &[long_utf8, recent_tail.into()]);
+        let inner = capped
+            .strip_prefix("<recent_context>\n")
+            .and_then(|s| s.strip_suffix("\n</recent_context>\n<transcript>\nfix it\n</transcript>"))
+            .expect("recent_context block before transcript");
+        assert!(inner.len() <= MAX_RECENT_CONTEXT_BYTES, "len {} > {}", inner.len(), MAX_RECENT_CONTEXT_BYTES);
+        assert!(inner.ends_with(recent_tail), "expected tail {recent_tail:?}, got {inner:?}");
+
+        // End-to-end check: system prompt stays byte-for-byte identical with/without recent_context.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", server.local_addr().unwrap());
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut conn, _) = server.accept().unwrap();
+                tx.send(read_request(&mut conn)).unwrap();
+                let body = r#"{"choices":[{"message":{"content":"{\"fixes\":[]}"}}]}"#;
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let mut c = Corrector {
+            endpoints: vec![Endpoint {
+                api: "openrouter".into(),
+                url,
+                model: "m".into(),
+                key: "k".into(),
+                extra: serde_json::json!({}),
+            }],
+            timeout: Duration::from_secs(5),
+            system: system_prompt(true),
+            terms: "ROK, MÁG".into(),
+            meter: None,
+            skip_file: None,
+            recent_context: Vec::new(),
+        };
+        c.correct("one two three").unwrap();
+        c.recent_context = vec!["working on ROK".into()];
+        c.correct("one two three").unwrap();
+
+        let parse_body = |req: String| -> serde_json::Value {
+            serde_json::from_str(&req[req.find("\r\n\r\n").unwrap() + 4..]).unwrap()
+        };
+        let b1 = parse_body(rx.recv().unwrap());
+        let b2 = parse_body(rx.recv().unwrap());
+        let sys1 = b1["messages"][0]["content"].as_str().unwrap();
+        let sys2 = b2["messages"][0]["content"].as_str().unwrap();
+        assert_eq!(sys1, sys2);
+        assert!(sys1.contains("If <recent_context> is present"));
+        assert_eq!(b1["messages"][1]["content"], "<transcript>\none two three\n</transcript>");
+        assert_eq!(
+            b2["messages"][1]["content"],
+            "<recent_context>\nworking on ROK\n</recent_context>\n<transcript>\none two three\n</transcript>"
+        );
+    }
+
+    #[test]
+    fn recent_context_ring_buffer_records_prunes_and_separates_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let rundir = dir.path();
+
+        // Missing file -> empty.
+        assert!(load_recent_context(rundir, "pane:1", 300.0, 2).is_empty());
+
+        // Corrupt file -> gracefully ignored and overwritten on next record.
+        std::fs::write(rundir.join(RECENT_CONTEXT_FILE), "{corrupt json").unwrap();
+        assert!(load_recent_context(rundir, "pane:1", 300.0, 2).is_empty());
+
+        // Per-target isolation, max-3 retention, chronological order, and limit.
+        record_recent_context(rundir, "pane:1", "first");
+        record_recent_context(rundir, "pane:1", "second");
+        record_recent_context(rundir, "pane:1", "third");
+        record_recent_context(rundir, "pane:1", "fourth");
+        record_recent_context(rundir, "pane:2", "other target");
+        record_recent_context(rundir, "pane:2", "   "); // blank ignored
+
+        assert_eq!(
+            load_recent_context(rundir, "pane:1", 300.0, 5),
+            vec!["second", "third", "fourth"]
+        );
+        assert_eq!(
+            load_recent_context(rundir, "pane:1", 300.0, 2),
+            vec!["third", "fourth"]
+        );
+        assert!(load_recent_context(rundir, "pane:1", 300.0, 0).is_empty());
+        assert_eq!(
+            load_recent_context(rundir, "pane:2", 300.0, 5),
+            vec!["other target"]
+        );
+
+        // Private permissions on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(rundir.join(RECENT_CONTEXT_FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Entry clipping to <= 240 chars (multi-byte UTF-8 safe).
+        record_recent_context(rundir, "pane:clip", &"é".repeat(300));
+        let clipped = load_recent_context(rundir, "pane:clip", 300.0, 1);
+        assert_eq!(clipped.len(), 1);
+        assert_eq!(clipped[0].chars().count(), RECENT_ENTRY_MAX_CHARS);
+
+        // Expiry filtering, 600s pruning, and 16-key cap using deterministic timestamps.
+        let dir2 = tempfile::tempdir().unwrap();
+        let r2 = dir2.path();
+        record_recent_context_at(r2, "pane:old", "stale entry", 1000.0);
+        assert!(load_recent_context_at(r2, "pane:old", 100.0, 3, 1200.0).is_empty());
+        assert_eq!(
+            load_recent_context_at(r2, "pane:old", 300.0, 3, 1200.0),
+            vec!["stale entry"]
+        );
+
+        // Recording at t=1700 prunes entries older than 600 s (1700 - 1000 > 600).
+        record_recent_context_at(r2, "pane:fresh", "fresh entry", 1700.0);
+        assert!(load_recent_context_at(r2, "pane:old", 10_000.0, 3, 1700.0).is_empty());
+        assert_eq!(
+            load_recent_context_at(r2, "pane:fresh", 300.0, 3, 1700.0),
+            vec!["fresh entry"]
+        );
+
+        // Capping total keys at 16 evicts the oldest keys.
+        for i in 0..20 {
+            record_recent_context_at(r2, &format!("k:{i}"), &format!("msg {i}"), 1701.0 + i as f64);
+        }
+        let store = read_recent_store(r2);
+        assert_eq!(store.len(), RECENT_MAX_KEYS);
+        assert!(!store.contains_key("pane:fresh"));
+        assert!(!store.contains_key("k:0"));
+        assert!(!store.contains_key("k:3"));
+        assert!(store.contains_key("k:4"));
+        assert!(store.contains_key("k:19"));
     }
 }

@@ -14,7 +14,14 @@ import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 gi.require_version("PangoCairo", "1.0")
-from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango, PangoCairo
+
+
+def _parse_idle_exit():
+    try:
+        return max(0.0, float(os.getenv("DICTATE_OSD_IDLE_EXIT_SECS", "0")))
+    except ValueError:
+        return 0.0
 
 
 def changed_words(previous, current):
@@ -198,7 +205,80 @@ class Overlay(Gtk.Window):
         self.connect("size-allocate", self.allocated)
         self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
         self.connect("button-press-event", self.dismiss)
-        GLib.timeout_add(33, self.tick)
+        self.idle_exit_secs = _parse_idle_exit()
+        self.grid = None
+        self.timer_id = None
+        self.timer_ms = None
+        self._in_timer = False
+        self._monitor = None
+        self._attach_monitor()
+        GLib.idle_add(self._initial_tick)
+
+    def _attach_monitor(self):
+        try:
+            gfile = Gio.File.new_for_path(str(self.path.parent))
+            flags = getattr(Gio.FileMonitorFlags, "WATCH_MOVES", Gio.FileMonitorFlags.NONE)
+            monitor = gfile.monitor_directory(flags, None)
+            monitor.set_rate_limit(10)
+            monitor.connect("changed", self._on_dir_changed)
+            self._monitor = monitor
+        except (OSError, GLib.Error):
+            self._monitor = None
+
+    def _on_dir_changed(self, _monitor, file, other_file, _event_type):
+        names = {f.get_basename() for f in (file, other_file) if f is not None}
+        keep = True
+        triggered = False
+        if self.grid is not None and self.grid.path.name in names:
+            self.grid.tick()
+            triggered = True
+        if self.path.name in names:
+            keep = self.tick()
+            triggered = True
+        if triggered and keep:
+            self._sync_timer()
+
+    def _desired_interval_ms(self):
+        if self.get_visible() or (self.grid is not None and self.grid.get_visible()):
+            return 33
+        return 250
+
+    def _sync_timer(self):
+        if self._in_timer:
+            return
+        desired = self._desired_interval_ms()
+        if self.timer_ms == desired and self.timer_id is not None:
+            return
+        if self.timer_id is not None:
+            GLib.source_remove(self.timer_id)
+        self.timer_ms = desired
+        self.timer_id = GLib.timeout_add(desired, self._on_timer)
+
+    def _initial_tick(self):
+        if self.grid is not None:
+            self.grid.tick()
+        if self.tick():
+            self._sync_timer()
+        return False
+
+    def _on_timer(self):
+        self._in_timer = True
+        try:
+            if self.grid is not None:
+                self.grid.tick()
+            keep = self.tick()
+        finally:
+            self._in_timer = False
+        if not keep:
+            self.timer_id = None
+            self.timer_ms = None
+            return False
+        desired = self._desired_interval_ms()
+        if desired != self.timer_ms:
+            self.timer_ms = desired
+            self.timer_id = GLib.timeout_add(desired, self._on_timer)
+            return False
+        return True
 
     def realized(self, _):
         win = self.get_window()
@@ -220,6 +300,7 @@ class Overlay(Gtk.Window):
     def dismiss(self, *_):
         self.hide()
         self.last_seen = time.monotonic()
+        self._sync_timer()
         return True
 
     def allocated(self, _, allocation):
@@ -339,7 +420,8 @@ class Overlay(Gtk.Window):
     def tick(self):
         now = time.monotonic()
         try:
-            stamp = self.path.stat().st_mtime_ns
+            st = self.path.stat()
+            stamp = (st.st_mtime_ns, st.st_ino, st.st_size)
             if stamp != self.stamp:
                 state = json.loads(self.path.read_text())
                 self.stamp = stamp
@@ -386,7 +468,7 @@ class Overlay(Gtk.Window):
                 if self.frame % 30 == 0:
                     self.get_window().raise_()
                 self.frame += 1
-        elif now-self.last_seen > 60:
+        elif self.idle_exit_secs > 0 and now-self.last_seen > self.idle_exit_secs:
             Gtk.main_quit()
             return False
         return True
@@ -576,7 +658,33 @@ class LayerGrid(Gtk.Window):
         area.connect("draw", self.draw)
         self.add(area)
         self.connect("realize", self.realized)
-        GLib.timeout_add(33, self.tick)
+        overlay.grid = self
+        self._monitor = None
+        if self.path.parent != overlay.path.parent:
+            self._attach_monitor()
+        GLib.idle_add(self._initial_tick)
+
+    def _attach_monitor(self):
+        try:
+            gfile = Gio.File.new_for_path(str(self.path.parent))
+            flags = getattr(Gio.FileMonitorFlags, "WATCH_MOVES", Gio.FileMonitorFlags.NONE)
+            monitor = gfile.monitor_directory(flags, None)
+            monitor.set_rate_limit(10)
+            monitor.connect("changed", self._on_dir_changed)
+            self._monitor = monitor
+        except (OSError, GLib.Error):
+            self._monitor = None
+
+    def _on_dir_changed(self, _monitor, file, other_file, _event_type):
+        names = {f.get_basename() for f in (file, other_file) if f is not None}
+        if self.path.name in names:
+            self.tick()
+            self.overlay._sync_timer()
+
+    def _initial_tick(self):
+        self.tick()
+        self.overlay._sync_timer()
+        return False
 
     def realized(self, _):
         self.input_shape_combine_region(cairo.Region())
@@ -585,7 +693,8 @@ class LayerGrid(Gtk.Window):
 
     def tick(self):
         try:
-            stamp = self.path.stat().st_mtime_ns
+            st = self.path.stat()
+            stamp = (st.st_mtime_ns, st.st_ino, st.st_size)
             if stamp != self.stamp:
                 self.stamp = stamp
                 self.state = json.loads(self.path.read_text())

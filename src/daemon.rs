@@ -367,8 +367,10 @@ fn read_recorder(
     Ok(RecorderRead { samples, first_chunk, longest_read, ended_at: Instant::now() })
 }
 
+const PREVIEW_RESUME_LAG: Duration = Duration::from_millis(250);
+
 fn preview_max_lag(ctx: &Ctx) -> Duration {
-    let ms = ctx.c("DICTATE_PREVIEW_MAX_LAG_MS", "1000").parse::<u64>().unwrap_or(1000);
+    let ms = ctx.c("DICTATE_PREVIEW_MAX_LAG_MS", "2500").parse::<u64>().unwrap_or(2500);
     Duration::from_millis(ms)
 }
 
@@ -381,6 +383,53 @@ fn should_pause_preview(
     queue_wait: Duration,
 ) -> bool {
     max_lag > Duration::ZERO && !preview_paused && !in_instruction && queue_wait > max_lag
+}
+
+/// True when a paused preview's queue has caught back up to real time and
+/// live streaming can restart on a fresh stream.
+fn should_resume_preview(preview_paused: bool, queue_wait: Duration) -> bool {
+    preview_paused && queue_wait <= PREVIEW_RESUME_LAG
+}
+
+/// Combine any text preserved before a lag pause with the active stream's
+/// output. While paused, `stream` still holds the pre-pause text already
+/// folded into `prefix`, so only `prefix` is shown until the stream restarts.
+fn combine_preview(prefix: &str, preview_paused: bool, committed: &str, tentative: &str) -> (String, String) {
+    if preview_paused {
+        return (prefix.to_string(), String::new());
+    }
+    if prefix.trim().is_empty() {
+        return (committed.to_string(), tentative.to_string());
+    }
+    let combined_committed = crate::segment::join(prefix, committed);
+    let combined_tentative = if !tentative.is_empty()
+        && !tentative.starts_with(char::is_whitespace)
+        && (committed.trim().is_empty() || committed.ends_with(char::is_whitespace))
+    {
+        format!(" {tentative}")
+    } else {
+        tentative.to_string()
+    };
+    (combined_committed, combined_tentative)
+}
+
+/// Best-effort read of the locked target label from `dictate-target.json`
+/// without coupling `daemon.rs` to `target.rs`.
+fn read_target_label(rundir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(rundir.join("dictate-target.json")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    val.get("label")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn listening_label(base: &str, target_label: Option<&str>) -> String {
+    match target_label.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(target) => format!("{base} \u{b7} {target}"),
+        None => base.to_string(),
+    }
 }
 
 fn capture(
@@ -442,8 +491,9 @@ fn process_capture(
     marks: &EditMarks,
 ) -> Result<Captured> {
     let setup_started = Instant::now();
+    let target_label = read_target_label(&ctx.paths.rundir);
     let overlay = Publisher { ctx, level_path, stop };
-    overlay.show("", "");
+    overlay.show_as(&listening_label("Listening", target_label.as_deref()), "", "");
 
     let (run, opts) = boosted_stream(ctx);
     let mut stream = session.stream(&run, &opts)?;
@@ -452,6 +502,8 @@ fn process_capture(
     let fixes = crate::boost::PreviewFixes::load();
     let max_lag = preview_max_lag(ctx);
     let mut preview_paused = false;
+    let mut preview_pauses = 0usize;
+    let mut preview_prefix = String::new();
     let mut kept_after_stop = 0usize;
     let mut longest_processing = Duration::ZERO;
     let mut longest_queue_wait = Duration::ZERO;
@@ -480,9 +532,11 @@ fn process_capture(
                     editor.apply(ctx, &mut audio, from);
                     // What follows the cut is a fresh dictation.
                     early = EarlyWorker::new(ctx);
+                    preview_prefix.clear();
                     if stop.get().is_none() {
                         drop(stream);
                         stream = session.stream(&run, &opts)?;
+                        preview_paused = false;
                     }
                 }
                 _ => {}
@@ -500,12 +554,26 @@ fn process_capture(
         }
         redraw |= editor.poll();
         if should_pause_preview(max_lag, preview_paused, instruction.is_some(), queue_wait) {
+            let t = stream.text();
+            let live = format!("{}{}", t.committed, t.tentative);
+            preview_prefix = crate::segment::join(&preview_prefix, &live);
             preview_paused = true;
+            preview_pauses += 1;
+            redraw = true;
+        } else if should_resume_preview(preview_paused, queue_wait) {
+            drop(stream);
+            stream = session.stream(&run, &opts)?;
+            if let Some((_, before)) = &mut instruction {
+                *before = 0;
+            }
+            preview_paused = false;
             redraw = true;
         }
         let t = stream.text();
+        let (live_committed, live_tentative) =
+            combine_preview(&preview_prefix, preview_paused, &t.committed, &t.tentative);
         // The instruction is not dictation: pause passes skip it.
-        let early_changed = instruction.is_none() && early.heard(&audio, &t.committed, &t.tentative);
+        let early_changed = instruction.is_none() && early.heard(&audio, &live_committed, &live_tentative);
         let stream_changed = if preview_paused {
             false
         } else {
@@ -521,16 +589,18 @@ fn process_capture(
                     overlay.show_as("Edit instruction", &editor.text(), &fixes.apply(&said));
                 }
                 None => {
-                    let (committed, tentative) = early.preview(&t.committed, &t.tentative);
+                    let (live_committed, live_tentative) =
+                        combine_preview(&preview_prefix, preview_paused, &t.committed, &t.tentative);
+                    let (committed, tentative) = early.preview(&live_committed, &live_tentative);
                     let committed = crate::segment::join(&editor.text(), &fixes.apply(&committed));
                     let label = if editor.pending() {
-                        "Applying edit"
+                        "Applying edit".to_string()
                     } else if preview_paused {
-                        "Listening (preview paused)"
+                        listening_label("Listening (catching up)", target_label.as_deref())
                     } else {
-                        "Listening"
+                        listening_label("Listening", target_label.as_deref())
                     };
-                    overlay.show_as(label, &committed, &fixes.apply(&tentative));
+                    overlay.show_as(&label, &committed, &fixes.apply(&tentative));
                 }
             }
         }
@@ -550,7 +620,7 @@ fn process_capture(
     let early = early.finish(&ctx.log, &audio);
     let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
     append_log(&ctx.log, &format!(
-        "{} daemon: {:.1}s captured; preview setup {:.0} ms, longest queue wait {:.0} ms, longest processing {:.0} ms ({slow_chunks} chunks over {CHUNK_MS} ms), preview paused {preview_paused}, {:.0} ms of audio drained after stop, early finish {:.0} ms",
+        "{} daemon: {:.1}s captured; preview setup {:.0} ms, longest queue wait {:.0} ms, longest processing {:.0} ms ({slow_chunks} chunks over {CHUNK_MS} ms), preview pauses {preview_pauses}, {:.0} ms of audio drained after stop, early finish {:.0} ms",
         crate::history::local_iso_now(), audio.len() as f64 / RATE as f64, ms(setup_time),
         ms(longest_queue_wait), ms(longest_processing), kept_after_stop as f64 * 1000.0 / RATE as f64, ms(t.elapsed()),
     ));
@@ -926,10 +996,6 @@ struct Publisher<'a> {
 }
 
 impl Publisher<'_> {
-    fn show(&self, committed: &str, tentative: &str) {
-        self.show_as("Listening", committed, tentative)
-    }
-
     fn show_as(&self, label: &str, committed: &str, tentative: &str) {
         if self.stop.get().is_some() {
             return;
@@ -1025,24 +1091,77 @@ mod tests {
 
     #[test]
     fn preview_backoff_respects_threshold_disable_and_state() {
-        let max_lag = Duration::from_millis(1000);
+        let max_lag = Duration::from_millis(2500);
         assert!(!should_pause_preview(Duration::ZERO, false, false, Duration::from_secs(10)));
-        assert!(!should_pause_preview(max_lag, false, false, Duration::from_millis(999)));
         assert!(!should_pause_preview(max_lag, false, false, Duration::from_millis(1000)));
-        assert!(should_pause_preview(max_lag, false, false, Duration::from_millis(1001)));
+        assert!(!should_pause_preview(max_lag, false, false, Duration::from_millis(2500)));
+        assert!(should_pause_preview(max_lag, false, false, Duration::from_millis(2501)));
         assert!(!should_pause_preview(max_lag, true, false, Duration::from_secs(5)));
         assert!(!should_pause_preview(max_lag, false, true, Duration::from_secs(5)));
 
+        assert!(!should_resume_preview(false, Duration::from_millis(0)));
+        assert!(!should_resume_preview(true, Duration::from_millis(251)));
+        assert!(should_resume_preview(true, Duration::from_millis(250)));
+        assert!(should_resume_preview(true, Duration::from_millis(50)));
+
         let tmp = tempfile::tempdir().unwrap();
-        assert_eq!(preview_max_lag(&ctx(tmp.path(), "", 0)), Duration::from_millis(1000));
+        assert_eq!(preview_max_lag(&ctx(tmp.path(), "", 0)), Duration::from_millis(2500));
         assert_eq!(
             preview_max_lag(&ctx_with(tmp.path(), "", 0, &[("DICTATE_PREVIEW_MAX_LAG_MS", "0")])),
             Duration::ZERO,
         );
         assert_eq!(
-            preview_max_lag(&ctx_with(tmp.path(), "", 0, &[("DICTATE_PREVIEW_MAX_LAG_MS", "2500")])),
-            Duration::from_millis(2500),
+            preview_max_lag(&ctx_with(tmp.path(), "", 0, &[("DICTATE_PREVIEW_MAX_LAG_MS", "4000")])),
+            Duration::from_millis(4000),
         );
+    }
+
+    #[test]
+    fn preview_prefix_combines_cleanly_across_pause_and_resume() {
+        assert_eq!(
+            combine_preview("", false, "hello", " world"),
+            ("hello".to_string(), " world".to_string()),
+        );
+        // While paused, stale stream text is ignored because it is already in prefix.
+        assert_eq!(
+            combine_preview("hello world", true, "hello", " world"),
+            ("hello world".to_string(), String::new()),
+        );
+        // After resume on a fresh stream, prefix is prepended with clean spacing.
+        assert_eq!(
+            combine_preview("hello world", false, "", "again"),
+            ("hello world".to_string(), " again".to_string()),
+        );
+        assert_eq!(
+            combine_preview("hello world", false, "next", "ing"),
+            ("hello world next".to_string(), "ing".to_string()),
+        );
+        assert_eq!(
+            combine_preview("hello world", false, "next ", "word"),
+            ("hello world next".to_string(), " word".to_string()),
+        );
+    }
+
+    #[test]
+    fn target_label_reads_optional_badge_and_formats_listening_label() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(read_target_label(tmp.path()), None);
+        assert_eq!(listening_label("Listening", None), "Listening");
+        assert_eq!(listening_label("Listening (catching up)", Some("   ")), "Listening (catching up)");
+
+        std::fs::write(tmp.path().join("dictate-target.json"), r#"{"label":"agy (%42)","wid":123}"#).unwrap();
+        assert_eq!(read_target_label(tmp.path()).as_deref(), Some("agy (%42)"));
+        assert_eq!(listening_label("Listening", Some("agy (%42)")), "Listening \u{b7} agy (%42)");
+        assert_eq!(
+            listening_label("Listening (catching up)", Some("Google-chrome")),
+            "Listening (catching up) \u{b7} Google-chrome",
+        );
+
+        std::fs::write(tmp.path().join("dictate-target.json"), r#"{"label":"   "}"#).unwrap();
+        assert_eq!(read_target_label(tmp.path()), None);
+
+        std::fs::write(tmp.path().join("dictate-target.json"), "not json").unwrap();
+        assert_eq!(read_target_label(tmp.path()), None);
     }
 
     /// Per request: samples received and the prompt.

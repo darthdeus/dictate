@@ -156,6 +156,18 @@ space (never Ctrl+J: in a shell that is Enter). `stop --sentence` ends the
 sentence instead: `. `, or a space after the text's own `.`, `?` or `!`.
 `DICTATE_JOIN=off` pastes the text alone.
 
+Target-lock-on-press (`DICTATE_LOCK_TARGET`, default `1`) captures the focused
+X11 window and tmux pane when you press talk so you can switch panes or windows
+immediately after release: background tmux panes receive text without stealing
+focus, non-tmux X11 windows have focus restored for paste, and rapid-fire
+dictations drain through an ordered delivery queue.
+
+Safe, zero-latency voice macros (`DICTATE_VOICE_MACROS`, default `1`) expand
+`"scratch that"` (drops the preceding clause), `"new paragraph"` (`\n\n`), and
+`"bullet point"` (`\n- `) on word boundaries, with conversational false-positive
+guards so phrases like `"start from scratch that way"` or `"add a new paragraph"`
+stay untouched.
+
 ### Capture corrections you already made
 
 For Codex CLI, Claude Code, and agy in tmux: dictate, edit the pasted text in the
@@ -223,9 +235,10 @@ short pieces; shorter ones get a speculative pass that is used if the pause
 was the end. `DICTATE_INCREMENTAL=0` makes each pause pass resend the whole
 recording instead, `DICTATE_EARLY_CORRECT=0` keeps incremental Whisper pause
 passes while deferring LLM correction to `stop`, and
-`DICTATE_PREVIEW_MAX_LAG_MS` pauses the live Nemotron preview if queue lag
-exceeds the threshold so audio capture and release stay fast. Without the
-daemon, `start`/`stop` record per process with a whisper snapshot preview.
+`DICTATE_PREVIEW_MAX_LAG_MS` (default `2500`) pauses and self-recovers the live
+Nemotron preview when queue lag exceeds the threshold so audio capture and
+release stay fast. Without the daemon, `start`/`stop` record per process with a
+whisper snapshot preview.
 
 The correction asks Qwen on Groq; when that request fails (the free tier's
 daily limit answers 429) it asks the same model on OpenRouter
@@ -239,6 +252,9 @@ The correction also formats code for agent chats: file names, paths,
 commands, flags, environment variables and identifiers get backticks
 ("claude dot md" -> `CLAUDE.md`, "dash dash release" -> `--release`);
 names like Rust or Locika stay plain. `DICTATE_CORRECT_FORMAT=0` turns it off.
+Recent-context correction (`DICTATE_CORRECT_CONTEXT`, default `1`) passes recent
+deliveries from the same pane or window to the correction model to disambiguate
+names and terms.
 
 For project-specific vocabulary, drop a `.dictate-terms` file in a repository
 root (comma- or newline-separated terms; blank lines and `#` comments are
@@ -247,10 +263,11 @@ ignored). When dictating inside a tmux pane, `dictate` walks up to the repo's
 `DICTATE_TERMS`. Set `DICTATE_REPO_TERMS=0` to disable per-repo loading.
 
 The GTK overlay (`bin/dictate-overlay`, `lib/dictate-overlay/overlay.py`) is
-built on first use. If Nix or the `<nixpkgs>` channel is unavailable, it
-reports the failure once through the desktop notification system when
-available and records it in the private state log.
-`DICTATE_OSD_BACKEND=feh` disables the panel (text is still delivered).
+built on first use and stays resident by default (`DICTATE_OSD_IDLE_EXIT_SECS`,
+default `0`; set a positive number of seconds to exit when idle). If Nix or the
+`<nixpkgs>` channel is unavailable, it reports the failure once through the
+desktop notification system when available and records it in the private state
+log. `DICTATE_OSD_BACKEND=feh` disables the panel (text is still delivered).
 
 ## Checks
 

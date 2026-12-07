@@ -12,9 +12,12 @@
 //! pid leads (through `/proc`) to its `tmux: client`, and `tmux list-clients`
 //! to that client's active pane. `DICTATE_JOIN=off` pastes the text alone.
 
+use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const REPO_TERMS_FILE: &str = ".dictate-terms";
 const REPO_TERMS_MAX_DEPTH: usize = 8;
@@ -91,6 +94,315 @@ pub fn tmux_pane_path(window_pid: u32) -> Option<PathBuf> {
         .next()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
+}
+
+/// The active pane ID (`%42`) of the tmux client under `window_pid`.
+pub fn active_tmux_pane(window_pid: u32) -> Option<String> {
+    client_fields(window_pid, "#{pane_id}")?
+        .into_iter()
+        .next()
+        .filter(|s| !s.is_empty())
+}
+
+/// Snapshot of the focused window (and active tmux pane, if any) captured on
+/// recording press, so delivery returns to the original target even if focus
+/// moves during dictation or transcription.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct LockedTarget {
+    pub window_id: u32,
+    pub window_class: String,
+    pub window_pid: Option<u32>,
+    pub tmux_pane: Option<String>,
+    pub tmux_pane_pid: Option<u32>,
+    pub tmux_app: Option<String>,
+    pub tmux_app_pid: Option<u32>,
+    pub tmux_app_started: Option<String>,
+    pub tmux_tty: Option<String>,
+    pub pane_path: Option<String>,
+    pub label: String,
+}
+
+impl LockedTarget {
+    /// Converts a locked tmux agent target into a `DraftTarget` so `learn`
+    /// provenance works seamlessly for background tmux deliveries.
+    pub fn draft_target(&self) -> Option<DraftTarget> {
+        let app = self.tmux_app.as_deref()?;
+        if !matches!(app, "codex" | "claude" | "agy") {
+            return None;
+        }
+        Some(DraftTarget {
+            window_pid: self.window_pid?,
+            pane: self.tmux_pane.as_ref().filter(|s| !s.is_empty())?.clone(),
+            pane_pid: self.tmux_pane_pid?,
+            app: app.to_string(),
+            app_pid: self.tmux_app_pid?,
+            app_started: self
+                .tmux_app_started
+                .as_ref()
+                .filter(|s| !s.is_empty())?
+                .clone(),
+            tty: self.tmux_tty.clone().unwrap_or_default(),
+        })
+    }
+
+    /// Stable key identifying this delivery target (`pane:<id>` or `win:<wid>`).
+    pub fn context_key(&self) -> String {
+        if let Some(pane) = self.tmux_pane.as_deref().filter(|s| !s.is_empty()) {
+            format!("pane:{pane}")
+        } else {
+            format!("win:{}", self.window_id)
+        }
+    }
+}
+
+/// Concise badge for the overlay, e.g. `"agy · rock"`, `"agy (%42)"`, or
+/// `"Google-chrome"`.
+pub fn format_target_label(
+    window_class: &str,
+    tmux_app: Option<&str>,
+    tmux_pane: Option<&str>,
+    pane_path: Option<&str>,
+) -> String {
+    let dir = pane_path
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .and_then(|p| Path::new(p).file_name())
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty());
+    let app = tmux_app.map(str::trim).filter(|a| !a.is_empty());
+    let pane = tmux_pane.map(str::trim).filter(|p| !p.is_empty());
+    let class = window_class.trim();
+
+    if let Some(app) = app {
+        if let Some(dir) = dir {
+            return format!("{app} \u{b7} {dir}");
+        }
+        if let Some(pane) = pane {
+            return format!("{app} ({pane})");
+        }
+        return app.to_string();
+    }
+    if let Some(pane) = pane {
+        if !class.is_empty() {
+            return format!("{class} ({pane})");
+        }
+        return pane.to_string();
+    }
+    class.to_string()
+}
+
+/// Captures the currently focused X11 window and (when it hosts a tmux client)
+/// its active pane metadata in a single `tmux list-clients` call.
+pub fn capture_locked_target(x: &crate::x11::X) -> Option<LockedTarget> {
+    let window_id = x.active_window_id()?;
+    let (window_class, window_pid) = x.window_class_and_pid(window_id);
+
+    let mut tmux_pane = None;
+    let mut tmux_pane_pid = None;
+    let mut tmux_app = None;
+    let mut tmux_app_pid = None;
+    let mut tmux_app_started = None;
+    let mut tmux_tty = None;
+    let mut pane_path = None;
+
+    if let Some(wpid) = window_pid {
+        if let Some(fields) = client_fields(
+            wpid,
+            "#{pane_id}\t#{pane_pid}\t#{pane_current_command}\t#{pane_tty}\t#{pane_current_path}",
+        ) {
+            if let [pane, pane_pid_s, cmd, tty, path] = fields.as_slice() {
+                tmux_pane = (!pane.is_empty()).then(|| pane.clone());
+                tmux_pane_pid = pane_pid_s.parse::<u32>().ok();
+                tmux_app = (!cmd.is_empty()).then(|| cmd.clone());
+                tmux_tty = (!tty.is_empty()).then(|| tty.clone());
+                pane_path = (!path.is_empty()).then(|| path.clone());
+
+                if let (Some(app_name), Some(ppid)) = (tmux_app.as_deref(), tmux_pane_pid) {
+                    if matches!(app_name, "codex" | "claude" | "agy") {
+                        let pid = std::iter::once(ppid).chain(descendants(ppid)).find(|p| {
+                            std::fs::read_to_string(format!("/proc/{p}/comm"))
+                                .is_ok_and(|name| name.trim() == app_name)
+                        });
+                        if let Some(pid) = pid {
+                            if let Some(started) = process_started(pid) {
+                                tmux_app_pid = Some(pid);
+                                tmux_app_started = Some(started);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let label = format_target_label(
+        &window_class,
+        tmux_app.as_deref(),
+        tmux_pane.as_deref(),
+        pane_path.as_deref(),
+    );
+
+    Some(LockedTarget {
+        window_id,
+        window_class,
+        window_pid,
+        tmux_pane,
+        tmux_pane_pid,
+        tmux_app,
+        tmux_app_pid,
+        tmux_app_started,
+        tmux_tty,
+        pane_path,
+        label,
+    })
+}
+
+pub fn locked_target_path(rundir: &Path) -> PathBuf {
+    rundir.join("dictate-target.json")
+}
+
+static TARGET_TMP_CTR: AtomicU64 = AtomicU64::new(0);
+
+/// Atomically writes `target` to `locked_target_path(rundir)`.
+pub fn save_locked_target(rundir: &Path, target: &LockedTarget) -> Result<()> {
+    let dest = locked_target_path(rundir);
+    let n = TARGET_TMP_CTR.fetch_add(1, Ordering::Relaxed);
+    let tmp = rundir.join(format!(".dictate-target.{}.{n}.tmp", std::process::id()));
+    let json = serde_json::to_vec(target).context("serializing locked target")?;
+    let write_res = (|| -> Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .with_context(|| format!("creating {}", tmp.display()))?;
+        f.write_all(&json)?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("renaming {} to {}", tmp.display(), dest.display()));
+    }
+    Ok(())
+}
+
+/// Atomically claims and removes `locked_target_path(rundir)`, returning the
+/// parsed `LockedTarget` if present.
+pub fn take_locked_target(rundir: &Path) -> Option<LockedTarget> {
+    let src = locked_target_path(rundir);
+    let n = TARGET_TMP_CTR.fetch_add(1, Ordering::Relaxed);
+    let claimed = rundir.join(format!(".dictate-target.take.{}.{n}.tmp", std::process::id()));
+    std::fs::rename(&src, &claimed).ok()?;
+    let bytes = std::fs::read(&claimed).ok();
+    let _ = std::fs::remove_file(&claimed);
+    serde_json::from_slice(&bytes?).ok()
+}
+
+fn panes_list_matches(stdout: &str, pane: &str, pane_pid: u32) -> bool {
+    stdout.lines().any(|line| {
+        let Some((id, pid_s)) = line.split_once('\t') else {
+            return false;
+        };
+        id == pane && pid_s.trim().parse::<u32>().ok() == Some(pane_pid)
+    })
+}
+
+/// Verifies `pane` still exists in tmux with the same `pane_pid`, and (when
+/// `app_pid`/`app_started` were recorded) that the agent process is still the
+/// same instance.
+pub fn tmux_pane_alive(
+    pane: &str,
+    pane_pid: u32,
+    app_pid: Option<u32>,
+    app_started: Option<&str>,
+) -> bool {
+    if pane.is_empty() || pane_pid == 0 {
+        return false;
+    }
+    let Ok(out) = Command::new("tmux")
+        .args(["list-panes", "-a", "-F", "#{pane_id}\t#{pane_pid}"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    if !panes_list_matches(&String::from_utf8_lossy(&out.stdout), pane, pane_pid) {
+        return false;
+    }
+    if let (Some(pid), Some(started)) = (app_pid, app_started) {
+        if process_started(pid).as_deref() != Some(started) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Pastes `text` directly into `pane` via tmux bracketed paste (`-p`) using a
+/// per-process temporary buffer deleted on paste (`-d`), without changing X11
+/// or tmux focus. Sends `C-j C-j` afterwards when `paragraph` is true.
+pub fn tmux_paste_to_pane(pane: &str, text: &str, paragraph: bool) -> Result<()> {
+    if !text.is_empty() {
+        let buf = format!("dictate-{}", std::process::id());
+        let mut child = Command::new("tmux")
+            .args(["load-buffer", "-b", &buf, "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("spawning tmux load-buffer")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(text.as_bytes())
+                .context("writing to tmux load-buffer")?;
+        }
+        let load_out = child
+            .wait_with_output()
+            .context("waiting for tmux load-buffer")?;
+        if !load_out.status.success() {
+            bail!(
+                "tmux load-buffer failed: {}",
+                String::from_utf8_lossy(&load_out.stderr).trim()
+            );
+        }
+
+        let paste_out = Command::new("tmux")
+            .args(["paste-buffer", "-p", "-d", "-b", &buf, "-t", pane])
+            .output()
+            .context("running tmux paste-buffer")?;
+        if !paste_out.status.success() {
+            let _ = Command::new("tmux")
+                .args(["delete-buffer", "-b", &buf])
+                .status();
+            bail!(
+                "tmux paste-buffer failed: {}",
+                String::from_utf8_lossy(&paste_out.stderr).trim()
+            );
+        }
+    }
+
+    if paragraph {
+        let keys_out = Command::new("tmux")
+            .args(["send-keys", "-t", pane, "C-j", "C-j"])
+            .output()
+            .context("running tmux send-keys")?;
+        if !keys_out.status.success() {
+            bail!(
+                "tmux send-keys failed: {}",
+                String::from_utf8_lossy(&keys_out.stderr).trim()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Walk upward from `start` (up to 8 levels, stopping after checking the
@@ -434,5 +746,116 @@ mod tests {
         );
         assert_eq!(merge_terms("", &extra), "whisper, Zephyr, WGPU");
         assert_eq!(merge_terms("Rust, ", &["Cargo".into()]), "Rust, Cargo");
+    }
+
+    fn sample_tmux_target() -> LockedTarget {
+        LockedTarget {
+            window_id: 0x2400003,
+            window_class: "Alacritty".into(),
+            window_pid: Some(1234),
+            tmux_pane: Some("%42".into()),
+            tmux_pane_pid: Some(5678),
+            tmux_app: Some("agy".into()),
+            tmux_app_pid: Some(9012),
+            tmux_app_started: Some("987654".into()),
+            tmux_tty: Some("/dev/pts/7".into()),
+            pane_path: Some("/home/user/projects/demo".into()),
+            label: "agy \u{b7} demo".into(),
+        }
+    }
+
+    #[test]
+    fn locked_target_json_round_trip_and_save_take() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = sample_tmux_target();
+
+        let json = serde_json::to_string(&target).unwrap();
+        let decoded: LockedTarget = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, target);
+
+        save_locked_target(tmp.path(), &target).unwrap();
+        assert!(locked_target_path(tmp.path()).is_file());
+
+        let taken = take_locked_target(tmp.path());
+        assert_eq!(taken, Some(target));
+        assert!(!locked_target_path(tmp.path()).exists());
+        // Second take is empty (atomic single-consume).
+        assert_eq!(take_locked_target(tmp.path()), None);
+    }
+
+    #[test]
+    fn format_target_label_variants() {
+        assert_eq!(
+            format_target_label("Alacritty", Some("agy"), Some("%42"), Some("/home/user/projects/demo")),
+            "agy \u{b7} demo"
+        );
+        assert_eq!(
+            format_target_label("Alacritty", Some("agy"), Some("%42"), None),
+            "agy (%42)"
+        );
+        assert_eq!(
+            format_target_label("Alacritty", Some("agy"), Some("%42"), Some("/")),
+            "agy (%42)"
+        );
+        assert_eq!(
+            format_target_label("Alacritty", Some("zsh"), None, None),
+            "zsh"
+        );
+        assert_eq!(
+            format_target_label("Alacritty", None, Some("%7"), None),
+            "Alacritty (%7)"
+        );
+        assert_eq!(
+            format_target_label("Google-chrome", None, None, None),
+            "Google-chrome"
+        );
+        assert_eq!(format_target_label("", None, None, None), "");
+    }
+
+    #[test]
+    fn locked_target_context_key_and_draft_target() {
+        let tmux_target = sample_tmux_target();
+        assert_eq!(tmux_target.context_key(), "pane:%42");
+        assert_eq!(
+            tmux_target.draft_target(),
+            Some(DraftTarget {
+                window_pid: 1234,
+                pane: "%42".into(),
+                pane_pid: 5678,
+                app: "agy".into(),
+                app_pid: 9012,
+                app_started: "987654".into(),
+                tty: "/dev/pts/7".into(),
+            })
+        );
+
+        let mut shell_target = tmux_target.clone();
+        shell_target.tmux_app = Some("zsh".into());
+        assert_eq!(shell_target.context_key(), "pane:%42");
+        assert_eq!(shell_target.draft_target(), None);
+
+        let browser_target = LockedTarget {
+            window_id: 0x1a00005,
+            window_class: "Google-chrome".into(),
+            window_pid: Some(4321),
+            tmux_pane: None,
+            tmux_pane_pid: None,
+            tmux_app: None,
+            tmux_app_pid: None,
+            tmux_app_started: None,
+            tmux_tty: None,
+            pane_path: None,
+            label: "Google-chrome".into(),
+        };
+        assert_eq!(browser_target.context_key(), "win:27262981");
+        assert_eq!(browser_target.draft_target(), None);
+    }
+
+    #[test]
+    fn panes_list_matches_exact_id_and_pid() {
+        let out = "%1\t100\n%42\t5678\n%420\t5678\n";
+        assert!(panes_list_matches(out, "%42", 5678));
+        assert!(!panes_list_matches(out, "%42", 9999));
+        assert!(!panes_list_matches(out, "%99", 5678));
     }
 }

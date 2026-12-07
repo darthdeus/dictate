@@ -16,6 +16,7 @@ pub fn known_keys() -> HashSet<&'static str> {
         "DICTATE_CHANNELS",
         "DICTATE_CLIPBOARD",
         "DICTATE_CORRECT",
+        "DICTATE_CORRECT_CONTEXT",
         "DICTATE_CORRECT_FALLBACK",
         "DICTATE_CORRECT_FALLBACK_KEY",
         "DICTATE_CORRECT_FALLBACK_MODEL",
@@ -43,6 +44,7 @@ pub fn known_keys() -> HashSet<&'static str> {
         "DICTATE_LLM_MODEL",
         "DICTATE_LLM_TIMEOUT",
         "DICTATE_LLM_URL",
+        "DICTATE_LOCK_TARGET",
         "DICTATE_MAX_SECS",
         "DICTATE_MIC",
         "DICTATE_MIN_PEAK",
@@ -55,6 +57,7 @@ pub fn known_keys() -> HashSet<&'static str> {
         "DICTATE_OSD_FG",
         "DICTATE_OSD_FONT",
         "DICTATE_OSD_HEIGHT",
+        "DICTATE_OSD_IDLE_EXIT_SECS",
         "DICTATE_OSD_MOTION",
         "DICTATE_OSD_SIZE",
         "DICTATE_OSD_SLIDE_DROP",
@@ -90,6 +93,7 @@ pub fn known_keys() -> HashSet<&'static str> {
         "DICTATE_VAD",
         "DICTATE_VAD_MODEL",
         "DICTATE_VAD_THRESHOLD",
+        "DICTATE_VOICE_MACROS",
     ]
     .into_iter()
     .collect()
@@ -447,5 +451,40 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.get("DICTATE_REPO_TERMS"), Some("0"));
         assert!(known_keys().contains("DICTATE_REPO_TERMS"));
+    }
+
+    #[test]
+    fn accepts_target_lock_context_macros_and_osd_idle_keys() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("c.toml");
+        std::fs::write(
+            &path,
+            concat!(
+                "DICTATE_LOCK_TARGET = true\n",
+                "DICTATE_CORRECT_CONTEXT = true\n",
+                "DICTATE_VOICE_MACROS = false\n",
+                "DICTATE_OSD_IDLE_EXIT_SECS = 60\n",
+            ),
+        )
+        .unwrap();
+        let cfg = load_from_env(&env_with_tmp(
+            tmp.path(),
+            [],
+            Some(path.to_str().unwrap()),
+        ))
+        .unwrap();
+        assert_eq!(cfg.get("DICTATE_LOCK_TARGET"), Some("1"));
+        assert_eq!(cfg.get("DICTATE_CORRECT_CONTEXT"), Some("1"));
+        assert_eq!(cfg.get("DICTATE_VOICE_MACROS"), Some("0"));
+        assert_eq!(cfg.get("DICTATE_OSD_IDLE_EXIT_SECS"), Some("60"));
+        let known = known_keys();
+        for key in [
+            "DICTATE_LOCK_TARGET",
+            "DICTATE_CORRECT_CONTEXT",
+            "DICTATE_VOICE_MACROS",
+            "DICTATE_OSD_IDLE_EXIT_SECS",
+        ] {
+            assert!(known.contains(key), "missing key {key}");
+        }
     }
 }

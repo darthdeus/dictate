@@ -10,9 +10,9 @@ use anyhow::{bail, Context, Result};
 use std::time::{Duration, Instant};
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ConnectionExt, CreateWindowAux, EventMask, PropMode, SelectionNotifyEvent,
-    SelectionRequestEvent, Window, WindowClass, KEY_PRESS_EVENT, KEY_RELEASE_EVENT,
-    SELECTION_NOTIFY_EVENT,
+    Atom, AtomEnum, ClientMessageData, ClientMessageEvent, ConnectionExt, CreateWindowAux,
+    EventMask, PropMode, SelectionNotifyEvent, SelectionRequestEvent, Window, WindowClass,
+    CLIENT_MESSAGE_EVENT, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, SELECTION_NOTIFY_EVENT,
 };
 use x11rb::protocol::xtest::{self, ConnectionExt as _};
 use x11rb::protocol::Event;
@@ -96,6 +96,59 @@ impl X {
         Ok(Self { conn, root, win, atoms })
     }
 
+    /// EWMH `_NET_ACTIVE_WINDOW` X11 window ID, if any.
+    pub fn active_window_id(&self) -> Option<u32> {
+        self.active_window()
+    }
+
+    /// True if X11 window `win` still exists on the server.
+    pub fn window_exists(&self, win: u32) -> bool {
+        if win == NONE {
+            return false;
+        }
+        self.conn
+            .get_window_attributes(win)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .is_some()
+    }
+
+    /// Requests that the window manager activate (focus) `win` via EWMH
+    /// `_NET_ACTIVE_WINDOW` (source indication 2 = pager/WM action, which i3
+    /// honors) and polls `active_window_id()` every 5 ms until `win` is active
+    /// or `timeout` elapses.
+    pub fn activate_window(&self, win: u32, timeout: Duration) -> Result<bool> {
+        if self.active_window_id() == Some(win) {
+            return Ok(true);
+        }
+        let ev = ClientMessageEvent {
+            response_type: CLIENT_MESSAGE_EVENT,
+            format: 32,
+            sequence: 0,
+            window: win,
+            type_: self.atoms.net_active_window,
+            data: ClientMessageData::from([2u32, CURRENT_TIME, 0, 0, 0]),
+        };
+        self.conn.send_event(
+            false,
+            self.root,
+            EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+            ev,
+        )?;
+        self.conn.flush()?;
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.active_window_id() == Some(win) {
+                return Ok(true);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(5).min(deadline - now));
+        }
+    }
+
     /// `_NET_WM_PID` of the EWMH active window.
     pub fn active_window_pid(&self) -> Option<u32> {
         let w = self.active_window()?;
@@ -108,14 +161,11 @@ impl X {
         r.value32().and_then(|mut v| v.next())
     }
 
-    /// Both WM_CLASS (class half) and `_NET_WM_PID` of the EWMH active window,
-    /// pipelined in one round trip after reading `_NET_ACTIVE_WINDOW`.
-    pub fn active_window_class_and_pid(&self) -> (String, Option<u32>) {
-        let Some(w) = self.active_window() else {
-            return (String::new(), None);
-        };
-        let class_cookie = self.conn.get_property(false, w, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256);
-        let pid_cookie = self.conn.get_property(false, w, self.atoms.net_wm_pid, AtomEnum::CARDINAL, 0, 1);
+    /// Both WM_CLASS (class half) and `_NET_WM_PID` of `win`, pipelined in one
+    /// round trip.
+    pub fn window_class_and_pid(&self, win: u32) -> (String, Option<u32>) {
+        let class_cookie = self.conn.get_property(false, win, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256);
+        let pid_cookie = self.conn.get_property(false, win, self.atoms.net_wm_pid, AtomEnum::CARDINAL, 0, 1);
         let class = class_cookie
             .ok()
             .and_then(|c| c.reply().ok())
@@ -126,6 +176,15 @@ impl X {
             .and_then(|c| c.reply().ok())
             .and_then(|r| r.value32().and_then(|mut v| v.next()));
         (class, pid)
+    }
+
+    /// Both WM_CLASS (class half) and `_NET_WM_PID` of the EWMH active window,
+    /// pipelined in one round trip after reading `_NET_ACTIVE_WINDOW`.
+    pub fn active_window_class_and_pid(&self) -> (String, Option<u32>) {
+        let Some(w) = self.active_window() else {
+            return (String::new(), None);
+        };
+        self.window_class_and_pid(w)
     }
 
     fn active_window(&self) -> Option<Window> {

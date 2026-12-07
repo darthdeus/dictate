@@ -14,13 +14,17 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::audio::{self, AudioBackend, ProcessAudio, RawFormat};
+use crate::audio::{AudioBackend, ProcessAudio, RawFormat};
 use crate::config::Config;
 use crate::correct::Corrector;
 use crate::daemon;
-use crate::delivery::{self, DeliveryAction, InputMode, OwnerWorker, PasteEngine, ProcessClipboard, Xdotool};
+use crate::deliver::{
+    claim_delivery_ticket, deliver_targeted, deliver_with, prefetch_delivery,
+    record_learning_delivery, DeliveryTicket,
+};
+use crate::delivery::{ProcessClipboard, Xdotool};
 use crate::x11::X;
-use crate::target::{self, Ending, Join};
+use crate::target::{self, Join};
 use crate::history::HistoryStore;
 use crate::overlay::{map_notify, JsonFileOverlay, OverlayBackend, OverlayMessage};
 use crate::paths::Paths;
@@ -28,6 +32,12 @@ use crate::state::{self, Claim, RecordingState};
 use crate::text;
 use crate::transcribe::{self, Engine, ParakeetConfig, WhisperConfig};
 use crate::wav;
+
+pub use crate::deliver::{cmd_paste_bench, deliver, DeliveryPrefetch};
+pub use crate::diag::{
+    cmd_bench, cmd_demo, cmd_doctor, cmd_level, cmd_meter, cmd_replay, cmd_scan, cmd_segbench,
+    cmd_serve, level_verdict,
+};
 
 /// Everything a command needs, built once in `main`.
 pub struct Ctx {
@@ -52,8 +62,14 @@ pub struct Ctx {
     /// What follows a dictation (`target`); `stop --sentence` sets
     /// `Sentence`.
     pub join: std::cell::Cell<Join>,
-    /// Cached per-repo glossary terms from the focused tmux pane's `.dictate-terms`.
+    /// Cached per-repo glossary terms from the locked or focused tmux pane's `.dictate-terms`.
     repo_terms: std::cell::OnceCell<Vec<String>>,
+    /// Working directory from the locked target pane (if captured on press), so
+    /// `.dictate-terms` still loads from the original repo even if focus moves.
+    locked_pane_path: std::cell::RefCell<Option<PathBuf>>,
+    /// Recent dictations to the current target for disambiguating names/terms
+    /// in the corrector (`DICTATE_CORRECT_CONTEXT=1`).
+    recent_context: std::cell::RefCell<Vec<String>>,
 }
 
 impl Ctx {
@@ -85,6 +101,8 @@ impl Ctx {
             correct_failures: std::cell::RefCell::new(None),
             join: std::cell::Cell::new(Join::Paragraph),
             repo_terms: std::cell::OnceCell::new(),
+            locked_pane_path: std::cell::RefCell::new(None),
+            recent_context: std::cell::RefCell::new(Vec::new()),
         })
     }
 
@@ -114,11 +132,11 @@ impl Ctx {
     pub(crate) fn mic(&self) -> String {
         self.c("DICTATE_MIC", "auto")
     }
-    fn pulse_mic(&self) -> String {
+    pub(crate) fn pulse_mic(&self) -> String {
         let m = self.mic();
         if m == "auto" { "@DEFAULT_SOURCE@".into() } else { m }
     }
-    fn engine(&self) -> Engine {
+    pub(crate) fn engine(&self) -> Engine {
         Engine::parse(&self.c("DICTATE_ENGINE", "whisper"))
     }
     pub(crate) fn channels(&self) -> u32 {
@@ -130,13 +148,13 @@ impl Ctx {
     pub(crate) fn max_secs(&self) -> u64 {
         self.c("DICTATE_MAX_SECS", "300").parse().unwrap_or(300)
     }
-    fn model(&self) -> String {
+    pub(crate) fn model(&self) -> String {
         self.c("DICTATE_MODEL", &default_model_file("ggml-large-v3-turbo.bin"))
     }
-    fn parakeet_model(&self) -> String {
+    pub(crate) fn parakeet_model(&self) -> String {
         self.c("DICTATE_PARAKEET_MODEL", &default_model_file("ggml-parakeet-tdt-0.6b-v3-f16.bin"))
     }
-    fn vad_model(&self) -> String {
+    pub(crate) fn vad_model(&self) -> String {
         self.c("DICTATE_VAD_MODEL", &default_model_file("ggml-silero-v5.1.2.bin"))
     }
     /// Glossary for restyle and correction. Separate from the whisper
@@ -154,6 +172,9 @@ impl Ctx {
         let extra = self.repo_terms.get_or_init(|| {
             if cfg!(test) {
                 return Vec::new();
+            }
+            if let Some(dir) = self.locked_pane_path.borrow().as_deref() {
+                return target::load_repo_terms(dir);
             }
             X::connect()
                 .ok()
@@ -188,11 +209,11 @@ impl Ctx {
         let default = if self.c("DICTATE_FINAL", "whisper") == "elevenlabs" { "0" } else { crate::segment::MIN_SEGMENT_MS };
         self.c("DICTATE_SEGMENT_MIN_MS", default).parse::<usize>().unwrap_or(default.parse().unwrap()) * wav::RATE as usize / 1000
     }
-    fn server(&self) -> String {
+    pub(crate) fn server(&self) -> String {
         // Explicit empty forces CLI; unset means default URL.
         self.cfg.get("DICTATE_SERVER").unwrap_or("http://127.0.0.1:8127").to_string()
     }
-    fn audio(&self) -> ProcessAudio {
+    pub(crate) fn audio(&self) -> ProcessAudio {
         ProcessAudio {
             pw_record_bin: "pw-record".into(),
             dictate_pw: self.c("DICTATE_PW", "1"),
@@ -201,10 +222,10 @@ impl Ctx {
             pulse_mic: self.pulse_mic(),
         }
     }
-    fn xdotool(&self) -> Xdotool {
+    pub(crate) fn xdotool(&self) -> Xdotool {
         Xdotool { bin: "xdotool".into() }
     }
-    fn clipboard(&self) -> ProcessClipboard {
+    pub(crate) fn clipboard(&self) -> ProcessClipboard {
         ProcessClipboard::new()
     }
 }
@@ -219,7 +240,7 @@ fn default_model_file(name: &str) -> String {
     format!("{}/.local/share/whisper/{name}", std::env::var("HOME").unwrap_or_default())
 }
 
-fn uid_string() -> String {
+pub(crate) fn uid_string() -> String {
     if let Some(uid) = std::env::var("UID").ok().filter(|s| !s.is_empty()) {
         return uid;
     }
@@ -387,6 +408,28 @@ pub fn cmd_start(ctx: &Ctx, llm_mode: bool) -> Result<()> {
     let _reload_lock = state::hold_reload_lock(&ctx.paths.rundir)?;
     let _ = std::fs::remove_file(cancelled_path(&ctx.paths));
     ctx.state.write_mode(if llm_mode { "llm" } else { "fast" })?;
+    // Snapshot the focused window / tmux pane before starting capture so
+    // `daemon.rs` immediately shows the locked target badge and delivery
+    // returns here even if focus moves. Never clobber an active recording.
+    if state::read_live_pid(&ctx.paths.pidfile).is_none() {
+        let locked_path = target::locked_target_path(&ctx.paths.rundir);
+        if ctx.c("DICTATE_LOCK_TARGET", "1") == "1" {
+            let captured = (!cfg!(test))
+                .then(X::connect)
+                .and_then(Result::ok)
+                .and_then(|x| target::capture_locked_target(&x));
+            match captured {
+                Some(ref t) => {
+                    let _ = target::save_locked_target(&ctx.paths.rundir, t);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&locked_path);
+                }
+            }
+        } else {
+            let _ = std::fs::remove_file(&locked_path);
+        }
+    }
     // A running daemon owns capture and the streaming preview; it publishes
     // to the overlay itself, so only the renderer needs starting here.
     match daemon::request(&ctx.paths, "start").as_deref() {
@@ -409,6 +452,7 @@ pub fn cmd_start(ctx: &Ctx, llm_mode: bool) -> Result<()> {
         notify(ctx, "dictate: model missing",
             &format!("{} — run: dictate doctor", ctx.model()), 5000);
         let _ = std::fs::remove_file(&ctx.paths.pidfile);
+        let _ = std::fs::remove_file(target::locked_target_path(&ctx.paths.rundir));
         anyhow::bail!("dictate: model missing: {}", ctx.model());
     }
     stop_preview(&ctx.paths);
@@ -419,6 +463,7 @@ pub fn cmd_start(ctx: &Ctx, llm_mode: bool) -> Result<()> {
         notify(ctx, "dictate: cannot preserve previous capture",
             &format!("see {}; recording not started", ctx.log.display()), 5000);
         let _ = std::fs::remove_file(&ctx.paths.pidfile);
+        let _ = std::fs::remove_file(target::locked_target_path(&ctx.paths.rundir));
         anyhow::bail!("dictate: cannot preserve previous capture");
     }
     let _ = std::fs::remove_file(&ctx.paths.raw);
@@ -443,6 +488,7 @@ pub fn cmd_start(ctx: &Ctx, llm_mode: bool) -> Result<()> {
     if state::read_live_pid(&ctx.paths.pidfile).is_none() {
         let tail = tail_file(&ctx.log, 2);
         let _ = std::fs::remove_file(&ctx.paths.pidfile);
+        let _ = std::fs::remove_file(target::locked_target_path(&ctx.paths.rundir));
         notify(ctx, "dictate: recorder failed to start", &tail, 5000);
         anyhow::bail!("dictate: recorder failed to start");
     }
@@ -598,6 +644,7 @@ pub fn cmd_cancel(ctx: &Ctx) -> Result<()> {
     };
     if cancelled {
         let _ = std::fs::remove_file(&ctx.paths.startfile);
+        let _ = std::fs::remove_file(target::locked_target_path(&ctx.paths.rundir));
         std::fs::write(cancelled_path(&ctx.paths), "")?;
         notify(ctx, "dictate: cancelled", "", 1200);
     }
@@ -616,8 +663,14 @@ pub fn cmd_stop(ctx: &Ctx) -> Result<()> {
     ctx.mark("stop_entered");
     // The release after `cancel`: that recording is already gone.
     if std::fs::remove_file(cancelled_path(&ctx.paths)).is_ok() {
+        let _ = std::fs::remove_file(target::locked_target_path(&ctx.paths.rundir));
         return Ok(());
     }
+    // Claim our ordered delivery slot and locked target atomically before
+    // telling the daemon to stop, so a rapid-fire next `start` cannot race
+    // with either the target snapshot or paste order.
+    let ticket = claim_delivery_ticket(&ctx.paths.rundir);
+    let locked = target::take_locked_target(&ctx.paths.rundir);
     match daemon::request(&ctx.paths, "stop").as_deref() {
         Some(r) if r.starts_with("ok") => {
             ctx.mark("recorder_stopped");
@@ -628,7 +681,7 @@ pub fn cmd_stop(ctx: &Ctx) -> Result<()> {
                 let _ = std::fs::remove_file(&path);
                 early
             }).flatten();
-            return finish_stop(ctx, early);
+            return finish_stop(ctx, early, locked, ticket);
         }
         Some(r) if r.starts_with("error") => {
             let _ = std::fs::remove_file(&ctx.paths.startfile);
@@ -695,13 +748,39 @@ pub fn cmd_stop(ctx: &Ctx) -> Result<()> {
         return Ok(());
     }
 
-    finish_stop(ctx, None)
+    finish_stop(ctx, None, locked, ticket)
 }
 
 /// The rest of `stop` once `Paths::wav` holds the clip: archive, transcribe,
 /// deliver.
-fn finish_stop(ctx: &Ctx, early: Option<EarlyPass>) -> Result<()> {
+fn finish_stop(
+    ctx: &Ctx,
+    early: Option<EarlyPass>,
+    locked: Option<target::LockedTarget>,
+    ticket: Option<DeliveryTicket>,
+) -> Result<()> {
     ctx.mark("audio_prepared");
+    if let Some(pane_path) = locked.as_ref().and_then(|t| t.pane_path.as_deref()) {
+        *ctx.locked_pane_path.borrow_mut() = Some(PathBuf::from(pane_path));
+    }
+    let context_key = if ctx.c("DICTATE_CORRECT_CONTEXT", "1") == "1" {
+        let key = locked
+            .as_ref()
+            .map(target::LockedTarget::context_key)
+            .or_else(|| {
+                (!cfg!(test))
+                    .then(X::connect)
+                    .and_then(Result::ok)
+                    .and_then(|x| target::capture_locked_target(&x))
+                    .map(|t| t.context_key())
+            })
+            .unwrap_or_else(|| "default".to_string());
+        let recent = crate::correct::load_recent_context(&ctx.paths.rundir, &key, 600.0, 2);
+        *ctx.recent_context.borrow_mut() = recent;
+        Some(key)
+    } else {
+        None
+    };
     let prefetch = (ctx.c("DICTATE_NOTYPE", "0") != "1").then(|| prefetch_delivery(ctx));
     let started = std::fs::read_to_string(&ctx.paths.startfile)
         .unwrap_or_else(|_| crate::history::local_iso_now());
@@ -779,16 +858,25 @@ fn finish_stop(ctx: &Ctx, early: Option<EarlyPass>) -> Result<()> {
     };
 
     if ctx.c("DICTATE_NOTYPE", "0") == "1" {
+        drop(ticket);
         ctx.clipboard().set(&text)?;
         if let Some(e) = &entry {
             ctx.history.set_status(e, "copied-to-clipboard");
         }
+        if let Some(ref key) = context_key {
+            crate::correct::record_recent_context(&ctx.paths.rundir, key, &text);
+        }
         notify_done(ctx, "Copied to clipboard", &raw, &text, entry.as_deref(), dur);
     } else {
-        let outcome = deliver_with(ctx, &text, prefetch, entry.is_some());
+        let outcome = deliver_targeted(ctx, &text, prefetch, entry.is_some(), locked.as_ref(), ticket);
         ctx.mark("delivery_returned");
         if let Some(e) = &entry {
-            ctx.history.set_status(e, "delivery-attempted");
+            let status = if outcome.copied_fallback {
+                "copied-to-clipboard"
+            } else {
+                "delivery-attempted"
+            };
+            ctx.history.set_status(e, status);
             record_learning_delivery(
                 ctx,
                 e,
@@ -799,7 +887,11 @@ fn finish_stop(ctx: &Ctx, early: Option<EarlyPass>) -> Result<()> {
                 audio_aligned,
             );
         }
-        notify_done(ctx, "Pasted", &raw, &text, entry.as_deref(), dur);
+        if let Some(ref key) = context_key {
+            crate::correct::record_recent_context(&ctx.paths.rundir, key, &text);
+        }
+        let label = outcome.status_label.as_deref().unwrap_or("Pasted");
+        notify_done(ctx, label, &raw, &text, entry.as_deref(), dur);
     }
     if let Some(e) = &entry {
         spawn_shadow(ctx, e);
@@ -856,7 +948,7 @@ pub fn run_shadow(ctx: &Ctx, entry: &Path) -> Result<()> {
 }
 
 /// Stage times of the current `stop`, from the release-timing TSV.
-fn release_marks(ctx: &Ctx) -> Vec<(String, f64)> {
+pub(crate) fn release_marks(ctx: &Ctx) -> Vec<(String, f64)> {
     std::fs::read_to_string(&ctx.paths.release_timing)
         .unwrap_or_default()
         .lines()
@@ -992,7 +1084,7 @@ pub enum TextOutcome {
 /// mono 16 kHz wav — everything `stop` does between capture and delivery,
 /// shared with `replay`. History statuses and transcripts are written only
 /// when `entry` is given; overlay notices are left to the caller.
-fn transcribe_to_text(ctx: &Ctx, wav: &Path, entry: Option<&Path>, mode: &str, early: Option<EarlyPass>)
+pub(crate) fn transcribe_to_text(ctx: &Ctx, wav: &Path, entry: Option<&Path>, mode: &str, early: Option<EarlyPass>)
     -> Result<TextOutcome> {
     let pass = FinalPass::new(ctx, "final");
 
@@ -1141,8 +1233,24 @@ fn transcribe_to_text(ctx: &Ctx, wav: &Path, entry: Option<&Path>, mode: &str, e
         ctx.mark("correction_finished");
     }
 
+    // Spoken macros ("scratch that", "new paragraph", "bullet point") run after
+    // correction and before restyle so restyle preserves explicit newlines/bullets.
+    text = text::apply_voice_macros(&text, ctx.c("DICTATE_VOICE_MACROS", "1") == "1");
+    if text.trim().is_empty() {
+        if let Some(e) = entry {
+            ctx.history.set_status(e, "no-speech");
+        }
+        return Ok(TextOutcome::NoSpeech);
+    }
+
     // Style last: the blocklist above matches whisper's own wording.
     text = text::restyle(&text, ctx.c("DICTATE_STYLE", "0") == "1", &ctx.terms());
+    if text.trim().is_empty() {
+        if let Some(e) = entry {
+            ctx.history.set_status(e, "no-speech");
+        }
+        return Ok(TextOutcome::NoSpeech);
+    }
     if let Some(e) = entry {
         ctx.history.save_text(e, &text, "transcript.txt");
         ctx.history.set_status(e, "ready");
@@ -1204,9 +1312,10 @@ impl FinalPass {
                 whisper.vad_threshold = ctx.c("DICTATE_VAD_THRESHOLD", "0.5");
             }
         }
+        let recent_context = ctx.recent_context.borrow().clone();
         let corrector = (ctx.c("DICTATE_CORRECT", "0") == "1")
             .then(|| Corrector::from_config(&ctx.cfg, &ctx.terms())
-                .map(|c| Corrector { meter: Some(meter.clone()), ..c })
+                .map(|c| Corrector { meter: Some(meter.clone()), recent_context, ..c })
                 .map_err(|e| format!("{e:#}")));
         let scribe = (ctx.c("DICTATE_FINAL", "whisper") == "elevenlabs")
             .then(|| crate::elevenlabs::Scribe::from_config(&ctx.cfg, &ctx.terms())
@@ -1371,385 +1480,6 @@ fn llm_cleanup(ctx: &Ctx, raw: &str) -> String {
     }
 }
 
-// ----------------------------------------------------------------- deliver
-
-/// Delivery work started while the text is still being recognized.
-#[derive(Default)]
-pub struct DeliveryPrefetch {
-    /// Tools engine: the probed backend and the clipboard to restore.
-    tools: Option<std::thread::JoinHandle<(ProcessClipboard, String)>>,
-    /// Native engine: our X connection and a `clipboard-owner` worker that
-    /// has already read the clipboard to restore.
-    x: Option<std::thread::JoinHandle<Result<X>>>,
-    owner: Option<OwnerWorker>,
-}
-
-fn paste_engine(ctx: &Ctx) -> PasteEngine {
-    PasteEngine::parse(&ctx.c("DICTATE_PASTE_ENGINE", "native"))
-}
-
-fn restore_mode(ctx: &Ctx) -> bool {
-    ctx.c("DICTATE_CLIPBOARD", "restore") == "restore"
-}
-
-fn settle_secs(ctx: &Ctx) -> f64 {
-    ctx.c("DICTATE_PASTE_SETTLE", "0.4").parse().unwrap_or(0.4)
-}
-
-fn dictate_exe() -> PathBuf {
-    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("dictate"))
-}
-
-/// Starts what `deliver_with` needs before the text exists, so it runs
-/// while whisper does: process spawns, X connections, and reading the
-/// clipboard to restore.
-fn prefetch_delivery(ctx: &Ctx) -> DeliveryPrefetch {
-    if InputMode::parse(&ctx.c("DICTATE_INPUT", "auto")) == InputMode::Type {
-        return DeliveryPrefetch::default();
-    }
-    match paste_engine(ctx) {
-        PasteEngine::Native => DeliveryPrefetch {
-            x: Some(std::thread::spawn(X::connect)),
-            owner: OwnerWorker::spawn(&dictate_exe()).ok(),
-            ..Default::default()
-        },
-        PasteEngine::Tools => {
-            // Save the clipboard for restoring while whisper runs, not after
-            // it (copyq answers in ~60 ms). A copy made in between is lost.
-            let restore = restore_mode(ctx);
-            DeliveryPrefetch {
-                tools: Some(std::thread::spawn(move || {
-                    let clip = ProcessClipboard::new();
-                    clip.backend();
-                    let prev = if restore { clip.get() } else { String::new() };
-                    (clip, prev)
-                })),
-                ..Default::default()
-            }
-        }
-    }
-}
-
-/// Metadata gathered while delivering, reused by `record_learning_delivery`
-/// so we do not re-open X or re-scan `/proc` + `tmux` for the ending.
-struct DeliveryOutcome {
-    destination: Option<target::DraftTarget>,
-    ending: Ending,
-    x: Option<X>,
-}
-
-/// Owns the clipboard from here: reads previous contents first (bash order),
-/// verifies ownership, sends one chord, restores in background.
-pub fn deliver(ctx: &Ctx, text: &str) {
-    let _ = deliver_with(ctx, text, None, false);
-}
-
-/// `deliver` with the work `prefetch_delivery` started (`None`: do it now).
-fn deliver_with(
-    ctx: &Ctx,
-    text: &str,
-    prefetch: Option<DeliveryPrefetch>,
-    need_destination: bool,
-) -> DeliveryOutcome {
-    let mode = InputMode::parse(&ctx.c("DICTATE_INPUT", "auto"));
-    if mode == InputMode::Type {
-        let window_pid = ctx.xdotool().active_window_pid();
-        let (destination, ending) = resolve_target_and_ending(ctx, window_pid, need_destination);
-        let _ = ctx.xdotool().type_text(&ending.apply(text), &ctx.c("DICTATE_TYPE_DELAY", "4"));
-        send_ending(ctx, ending);
-        return DeliveryOutcome { destination, ending, x: None };
-    }
-    let p = prefetch.unwrap_or_default();
-    if paste_engine(ctx) == PasteEngine::Native {
-        let x = match p.x.map(|h| h.join()) {
-            Some(Ok(Ok(x))) => Ok(x),
-            _ => X::connect(),
-        };
-        match x {
-            Ok(x) => match deliver_native(ctx, text, mode, &x, p.owner, need_destination) {
-                Ok((destination, ending)) => {
-                    return DeliveryOutcome { destination, ending, x: Some(x) };
-                }
-                Err(e) => append_log(
-                    &ctx.log,
-                    &format!("note: native paste unavailable ({e:#}), using copyq/xclip"),
-                ),
-            },
-            Err(e) => append_log(
-                &ctx.log,
-                &format!("note: native paste unavailable ({e:#}), using copyq/xclip"),
-            ),
-        }
-    }
-    let (destination, ending) = deliver_tools(
-        ctx,
-        text,
-        mode,
-        p.tools.and_then(|h| h.join().ok()),
-        need_destination,
-    );
-    DeliveryOutcome { destination, ending, x: None }
-}
-
-fn paste_key_delay(ctx: &Ctx) -> std::time::Duration {
-    let ms = delivery::paste_delay_ms(&ctx.c("DICTATE_PASTE_KEY_DELAY", "0.012")).max(0) as u64;
-    std::time::Duration::from_millis(ms)
-}
-
-/// What follows the dictation given the focused tmux pane's command (if any).
-fn ending_for_command(ctx: &Ctx, command: Option<&str>) -> Ending {
-    if ctx.c("DICTATE_JOIN", "smart") == "off" {
-        return Ending::None;
-    }
-    target::plan(
-        command,
-        ctx.join.get(),
-        &ctx.c("DICTATE_PARAGRAPH_APPS", "claude|codex|agy"),
-    )
-}
-
-/// What follows the dictation in the focused window (`target`).
-fn ending_for(ctx: &Ctx, window_pid: Option<u32>) -> Ending {
-    if ctx.c("DICTATE_JOIN", "smart") == "off" {
-        return Ending::None;
-    }
-    if ctx.join.get() == Join::Sentence {
-        return Ending::Sentence;
-    }
-    let command = window_pid.and_then(target::tmux_command);
-    ending_for_command(ctx, command.as_deref())
-}
-
-/// Resolves the learning `DraftTarget` (when requested) and `Ending` from one
-/// `window_pid`, reusing `DraftTarget::app` as the tmux command so `/proc` and
-/// `tmux` are not queried twice before delivery.
-fn resolve_target_and_ending(
-    ctx: &Ctx,
-    window_pid: Option<u32>,
-    need_destination: bool,
-) -> (Option<target::DraftTarget>, Ending) {
-    let destination = if need_destination {
-        window_pid.and_then(target::draft_target)
-    } else {
-        None
-    };
-    let ending = match &destination {
-        Some(dest) => ending_for_command(ctx, Some(&dest.app)),
-        None => ending_for(ctx, window_pid),
-    };
-    (destination, ending)
-}
-
-fn record_learning_delivery(
-    ctx: &Ctx,
-    entry: &Path,
-    text: &str,
-    destination: Option<target::DraftTarget>,
-    ending: Ending,
-    x: Option<&X>,
-    audio_aligned: bool,
-) {
-    let Some(destination) = destination.filter(|t| {
-        let current = match x {
-            Some(x) => x.active_window_pid().and_then(target::draft_target),
-            None => crate::learn::focused_target().ok(),
-        };
-        current.as_ref() == Some(t)
-    }) else {
-        return;
-    };
-    let delivered = match ending {
-        Ending::Paragraph => format!("{text}\n\n"),
-        ending => ending.apply(text),
-    };
-    if let Err(err) =
-        crate::learn::record_delivery(ctx, entry, &delivered, destination, audio_aligned)
-    {
-        append_log(
-            &ctx.log,
-            &format!("note: correction provenance unavailable: {err:#}"),
-        );
-    }
-}
-
-fn send_paste_native(ctx: &Ctx, x: &X, chord: &str) {
-    if let Err(e) = x.send_keys(&[chord], paste_key_delay(ctx)) {
-        append_log(&ctx.log, &format!("note: native XTest paste failed ({e:#}), using xdotool"));
-        let _ = ctx.xdotool().send_paste(
-            chord,
-            &ctx.c("DICTATE_PASTE_KEY_DELAY", "0.012"),
-            ctx.timing_tsv(),
-        );
-    } else {
-        ctx.mark("paste_shortcut_sent");
-    }
-}
-
-/// The keys an ending sends after the text (`Ending::apply` adds the rest).
-fn send_ending(ctx: &Ctx, ending: Ending) {
-    if ending == Ending::Paragraph {
-        let _ = ctx.xdotool().key(&["ctrl+j", "ctrl+j"], &ctx.c("DICTATE_PASTE_KEY_DELAY", "0.012"));
-    }
-}
-
-fn send_ending_native(ctx: &Ctx, x: &X, ending: Ending) {
-    if ending == Ending::Paragraph {
-        if let Err(e) = x.send_keys(&["ctrl+j", "ctrl+j"], paste_key_delay(ctx)) {
-            append_log(&ctx.log, &format!("note: native XTest ending failed ({e:#}), using xdotool"));
-            send_ending(ctx, ending);
-        }
-    }
-}
-
-/// The native engine. `Err` only before anything reached the window, so
-/// the caller can fall back to the tools engine.
-fn deliver_native(
-    ctx: &Ctx,
-    text: &str,
-    mode: InputMode,
-    x: &X,
-    owner: Option<OwnerWorker>,
-    need_destination: bool,
-) -> Result<(Option<target::DraftTarget>, Ending)> {
-    let (cls, window_pid) = x.active_window_class_and_pid();
-    ctx.mark("window_class_read");
-    let (destination, ending) = resolve_target_and_ending(ctx, window_pid, need_destination);
-    let joined = ending.apply(text);
-    let text = joined.as_str();
-    let chord = match delivery::select_action(mode, &cls, &ctx.c("DICTATE_TERMINALS", delivery::DEFAULT_TERMINALS)) {
-        DeliveryAction::Type => {
-            let _ = ctx.xdotool().type_text(text, &ctx.c("DICTATE_TYPE_DELAY", "4"));
-            send_ending_native(ctx, x, ending);
-            return Ok((destination, ending));
-        }
-        DeliveryAction::Paste { chord } => chord,
-    };
-    let mut owner = match owner {
-        Some(o) => o,
-        None => OwnerWorker::spawn(&dictate_exe())?,
-    };
-    ctx.mark("clipboard_backend_selected");
-    // The worker re-reads the clipboard to restore, takes it, and answers
-    // once the X server lists it as the owner.
-    owner.offer(text, restore_mode(ctx), settle_secs(ctx), std::time::Duration::from_secs(1))?;
-    ctx.mark("clipboard_set");
-    // Never paste what was there before: read it back through the server.
-    if x.read_clipboard(std::time::Duration::from_millis(200)).ok().flatten().as_deref() != Some(text) {
-        append_log(&ctx.log, "note: clipboard not ready, typing instead");
-        // The worker still restores the previous clipboard when it settles.
-        owner.pasted();
-        let _ = ctx.xdotool().type_text(text, &ctx.c("DICTATE_TYPE_DELAY", "4"));
-        send_ending_native(ctx, x, ending);
-        return Ok((destination, ending));
-    }
-    ctx.mark("clipboard_verified");
-    send_paste_native(ctx, x, chord);
-    send_ending_native(ctx, x, ending);
-    owner.pasted();
-    Ok((destination, ending))
-}
-
-/// The tools engine (`DICTATE_PASTE_ENGINE=tools`, and the fallback):
-/// copyq or xclip and xdotool processes for every step.
-fn deliver_tools(
-    ctx: &Ctx,
-    text: &str,
-    mode: InputMode,
-    saved: Option<(ProcessClipboard, String)>,
-    need_destination: bool,
-) -> (Option<target::DraftTarget>, Ending) {
-    let cls = ctx.xdotool().active_window_class();
-    ctx.mark("window_class_read");
-    let window_pid = ctx.xdotool().active_window_pid();
-    let (destination, ending) = resolve_target_and_ending(ctx, window_pid, need_destination);
-    let joined = ending.apply(text);
-    let text = joined.as_str();
-    match delivery::select_action(mode, &cls, &ctx.c("DICTATE_TERMINALS", delivery::DEFAULT_TERMINALS)) {
-        DeliveryAction::Type => {
-            let _ = ctx.xdotool().type_text(text, &ctx.c("DICTATE_TYPE_DELAY", "4"));
-            send_ending(ctx, ending);
-        }
-        DeliveryAction::Paste { chord } => {
-            let (clip, saved_clipboard) = match saved {
-                Some((clip, prev)) => (clip, Some(prev)),
-                None => (ctx.clipboard(), None),
-            };
-            clip.backend();
-            ctx.mark("clipboard_backend_selected");
-            let prev = if restore_mode(ctx) {
-                saved_clipboard.unwrap_or_else(|| clip.get())
-            } else {
-                String::new()
-            };
-            ctx.mark("clipboard_saved");
-            if clip.set(text).is_err() {
-                let _ = ctx.xdotool().type_text(text, &ctx.c("DICTATE_TYPE_DELAY", "4"));
-                send_ending(ctx, ending);
-                return (destination, ending);
-            }
-            ctx.mark("clipboard_set");
-            if !delivery::wait_clipboard(|| clip.get(), text, 10) {
-                append_log(&ctx.log, "note: clipboard not ready, typing instead");
-                let _ = ctx.xdotool().type_text(text, &ctx.c("DICTATE_TYPE_DELAY", "4"));
-                send_ending(ctx, ending);
-                return (destination, ending);
-            }
-            ctx.mark("clipboard_verified");
-            let _ = ctx.xdotool().send_paste(chord, &ctx.c("DICTATE_PASTE_KEY_DELAY", "0.012"), ctx.timing_tsv());
-            send_ending(ctx, ending);
-            if restore_mode(ctx) && !prev.is_empty() {
-                // Detached re-execution outlives `stop` (bash background
-                // subshell); a thread here would die with the process before
-                // the settle delay elapsed and never restore.
-                if delivery::schedule_detached_restore(
-                    &ctx.paths.datadir, &dictate_exe(), &clip, text, &prev, settle_secs(ctx),
-                ).is_err() {
-                    append_log(&ctx.log, "note: clipboard restore unavailable, keeping dictation text");
-                }
-            }
-        }
-    }
-    (destination, ending)
-}
-
-/// Hidden `dictate paste-bench`: `runs` deliveries of `text` (numbered) to
-/// the focused window, timed like `stop` times them, one TSV row of
-/// milliseconds per run. It changes the clipboard and sends keys: run it on
-/// an isolated X server (`DISPLAY=:77`), never on the desktop in use.
-pub fn cmd_paste_bench(ctx: &Ctx, text: &str, runs: usize, work_ms: u64, gap_ms: u64) -> Result<()> {
-    const STEPS: [&str; 7] = ["window_class_read", "clipboard_backend_selected", "clipboard_saved",
-        "clipboard_set", "clipboard_verified", "paste_shortcut_sent", "delivery_returned"];
-    println!("run\t{}\ttotal", STEPS.join("\t"));
-    ctx.timing_active.set(true);
-    for run in 0..runs {
-        let _ = std::fs::write(&ctx.paths.release_timing, "event\ttimestamp\n");
-        let prefetch = prefetch_delivery(ctx);
-        // Stands in for recognition, which the prefetch overlaps.
-        std::thread::sleep(std::time::Duration::from_millis(work_ms));
-        ctx.mark("text_ready");
-        let _ = deliver_with(ctx, &format!("{text} {run}"), Some(prefetch), false);
-        ctx.mark("delivery_returned");
-        let marks = release_marks(ctx);
-        let at = |e: &str| marks.iter().find(|(n, _)| n == e).map(|(_, t)| *t);
-        let t0 = at("text_ready").unwrap_or(0.0);
-        let mut prev = t0;
-        let mut row = vec![run.to_string()];
-        for step in STEPS {
-            match at(step) {
-                Some(t) => {
-                    row.push(format!("{:.1}", (t - prev) * 1000.0));
-                    prev = t;
-                }
-                None => row.push("-".into()),
-            }
-        }
-        row.push(format!("{:.1}", (prev - t0) * 1000.0));
-        println!("{}", row.join("\t"));
-        std::thread::sleep(std::time::Duration::from_millis(gap_ms));
-    }
-    Ok(())
-}
-
 // ------------------------------------------------------------------- retry
 
 /// `dictate retry [id]`: deliver a saved transcript (bash `history_retry`).
@@ -1786,51 +1516,6 @@ pub fn cmd_retry(ctx: &Ctx, id: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-// ------------------------------------------------------------------ replay
-
-/// `replay [n]`: run the newest `n` saved dictations back through the same
-/// audio → text path as `stop` and compare against the transcript saved at
-/// the time. Read-only: no history writes, overlay, or delivery. Entries
-/// cleaned by the LLM pass are skipped, since replay never calls it.
-///
-/// A difference is not automatically a regression — prompt, model, or
-/// config may have changed since the recording — but on unchanged config it
-/// should be rare. Returns the exit code: 0 identical, 1 any difference.
-pub fn cmd_replay(ctx: &Ctx, n: usize) -> Result<i32> {
-    let (mut total, mut same) = (0, 0);
-    for entry in ctx.history.entries()? {
-        if total == n {
-            break;
-        }
-        let wav = entry.join("audio.wav");
-        let Ok(saved) = std::fs::read_to_string(entry.join("transcript.txt")) else { continue };
-        if !wav.is_file() || entry.join("transcript.cleaned.txt").exists() {
-            continue;
-        }
-        total += 1;
-        let id = entry.file_name().and_then(|n| n.to_str()).unwrap_or("?");
-        let started = now_unix();
-        let now = match transcribe_to_text(ctx, &wav, None, "fast", None) {
-            Ok(TextOutcome::Ready { text, .. }) => text,
-            Ok(TextOutcome::Silence(_)) => "<silence>".into(),
-            Ok(TextOutcome::NoSpeech) => "<no speech>".into(),
-            Ok(TextOutcome::Noise(t)) => format!("<noise: {t}>"),
-            Err(e) => format!("<error: {e:#}>"),
-        };
-        let ms = (now_unix() - started) * 1000.0;
-        if now.trim() == saved.trim() {
-            same += 1;
-            println!("same  {id}  {ms:5.0}ms");
-        } else {
-            println!("DIFF  {id}  {ms:5.0}ms");
-            println!("      saved: {}", saved.trim());
-            println!("      now:   {}", now.trim());
-        }
-    }
-    println!("{same}/{total} identical");
-    Ok(if same == total { 0 } else { 1 })
-}
-
 // ------------------------------------------------------------------ toggle
 
 pub fn cmd_toggle(ctx: &Ctx) -> Result<()> {
@@ -1841,644 +1526,6 @@ pub fn cmd_toggle(ctx: &Ctx) -> Result<()> {
     } else {
         cmd_start(ctx, false)
     }
-}
-
-// -------------------------------------------------------------------- demo
-
-/// Visual-only walkthrough: no mic, transcribe, clipboard, or typing.
-pub fn cmd_demo(ctx: &Ctx) -> Result<()> {
-    if state::read_live_pid(&ctx.paths.pidfile).is_some() {
-        anyhow::bail!("Finish the current recording before running the demo.");
-    }
-    let done: u64 = ctx.c("DICTATE_OSD_DONE_MS", "1000").parse().unwrap_or(1000);
-    notify(ctx, "\u{1f3a4} recording\u{2026}", "", 30000);
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    notify(ctx, "\u{1f3a4} A quieter panel, with room to follow your thoughts.", "", 30000);
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    notify(ctx, "\u{1f3a4} A quieter panel, with room to follow your thoughts. Live text stays readable as you keep speaking.", "", 30000);
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    notify(ctx, "\u{23f3} Transcribing", "", 30000);
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    notify(ctx, "\u{23f3} Polishing wording", "A quieter panel, with room to follow your thoughts.", 30000);
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    notify(ctx, "A quieter panel, with room to follow your thoughts.", "", done);
-    Ok(())
-}
-
-// ------------------------------------------------------------------- doctor
-
-/// Full `dictate doctor` port. Returns exit code (0 ok, 1 problems).
-/// Levels mirror bash: `ok`, non-fatal `warn`, fatal `MISS` (rc=1).
-pub fn cmd_doctor(ctx: &Ctx) -> i32 {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Level {
-        Ok,
-        Warn,
-        Miss,
-    }
-    let mut rc = 0;
-    let mut show = |level: Level, msg: String| {
-        if level == Level::Miss {
-            rc = 1;
-        }
-        let tag = match level {
-            Level::Ok => "ok",
-            Level::Warn => "warn",
-            Level::Miss => "MISS",
-        };
-        println!("  {tag}    {msg}");
-    };
-    for b in ["ffmpeg", "ffprobe", "xdotool", "pactl", "jq", "curl", "python3", "timeout", "flock", "pgrep", "pkill", "awk", "sha256sum"] {
-        let found = crate::doctor::lookup_in_path(b);
-        show(if found { Level::Ok } else { Level::Miss }, b.to_string());
-    }
-    if crate::doctor::lookup_in_path("pw-record") {
-        show(Level::Ok, "pw-record (PipeWire capture)".into());
-    } else {
-        show(Level::Warn, "pw-record missing — ffmpeg PulseAudio capture will be used".into());
-    }
-    if crate::doctor::lookup_in_path("dunstify") || crate::doctor::lookup_in_path("notify-send") {
-        show(Level::Ok, "desktop notifications (failure fallback)".into());
-    } else {
-        show(Level::Warn, "no desktop notification command — overlay failures only reach the log".into());
-    }
-    if ctx.c("DICTATE_OSD_BACKEND", "gtk") == "gtk" {
-        show(
-            if crate::doctor::lookup_in_path("nix-build") { Level::Ok } else { Level::Miss },
-            "nix-build (GTK overlay runtime)".into(),
-        );
-    } else {
-        // Non-fatal: the feh image backend is bash-only (see README port
-        // notes); text delivery still works, only the overlay stays dark.
-        show(Level::Warn, "DICTATE_OSD_BACKEND=feh is bash-only; this binary shows no overlay".into());
-    }
-    let (engine_bin, engine_label, model) = match ctx.engine() {
-        Engine::Parakeet => ("parakeet-cli", "parakeet-cli (selected engine)", ctx.parakeet_model()),
-        Engine::Whisper => ("whisper-cli", "whisper-cli (selected engine)", ctx.model()),
-    };
-    show(
-        if crate::doctor::lookup_in_path(engine_bin) { Level::Ok } else { Level::Miss },
-        engine_label.into(),
-    );
-    if Path::new(&model).exists() {
-        show(Level::Ok, format!("model {model}"));
-    } else {
-        show(Level::Miss, format!("model {model}"));
-        println!("        install whisper.cpp and download a compatible ggml model");
-        println!("        see the project README for setup instructions");
-    }
-    if ctx.c("DICTATE_VAD", "0") == "1" {
-        // Same default as stop: an unset key still resolves to the standard
-        // Silero model instead of reporting a missing empty path.
-        let vm = ctx.vad_model();
-        show(
-            if Path::new(&vm).exists() { Level::Ok } else { Level::Miss },
-            format!("vad   enabled, {vm}"),
-        );
-    } else {
-        show(Level::Ok, "vad   disabled (enable with DICTATE_VAD=1 if needed)".into());
-    }
-    if ctx.engine() == Engine::Parakeet {
-        show(Level::Ok, "server not used by parakeet engine".into());
-    } else if server_up(&ctx.server()) {
-        show(Level::Ok, format!("server {} (resident)", ctx.server()));
-    } else {
-        show(Level::Warn, format!("server {} unreachable — falling back to whisper-cli", ctx.server()));
-        println!("        start it with: dictate serve");
-    }
-    // Disk space (>1GiB free required).
-    let df = std::process::Command::new("df")
-        .args(["-Pk", &ctx.paths.datadir.display().to_string()])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
-    show(
-        if crate::doctor::df_has_space(&df) { Level::Ok } else { Level::Miss },
-        format!("space on {}", ctx.paths.datadir.display()),
-    );
-    // History.
-    if ctx.history.enabled {
-        show(
-            if ctx.paths.history_dir.is_dir() { Level::Ok } else { Level::Miss },
-            format!("history {}", ctx.paths.history_dir.display()),
-        );
-    } else {
-        show(Level::Warn, "history disabled — failed pastes and audio will not be retained".into());
-    }
-    // Stray recorders.
-    let strays = state::stray_recorder_pids(&uid_string(), state::RECORDER_PATTERN);
-    if strays.is_empty() {
-        show(Level::Ok, "no stray recorders".into());
-    } else {
-        show(Level::Miss, format!("stray recorder(s) still running: {strays:?}"));
-        println!("        they hold disk even after deletion — fix: dictate stop");
-    }
-    // Mic present in pactl sources.
-    let mic_ok = mic_present(&ctx.mic());
-    show(if mic_ok { Level::Ok } else { Level::Miss }, format!("mic   {}", ctx.mic()));
-    if !mic_ok {
-        println!("        available sources:");
-        if let Ok(o) = std::process::Command::new("pactl").args(["list", "short", "sources"]).output() {
-            for line in String::from_utf8_lossy(&o.stdout).lines() {
-                if let Some(name) = line.split_whitespace().nth(1) {
-                    println!("          {name}");
-                }
-            }
-        }
-    }
-    // The example keyd integration sends F19 for a press/release binding;
-    // `dictate hotkey` clears its keysyms while it listens. Informational;
-    // start/stop/toggle do not require it.
-    let line = std::process::Command::new("xmodmap").args(["-pke"]).output()
-        .ok()
-        .and_then(|o| String::from_utf8_lossy(&o.stdout).lines()
-            .find(|l| l.starts_with("keycode 197 ="))
-            .map(|l| l["keycode 197 =".len()..].trim().to_string()));
-    let (level, msg) = match line.as_deref() {
-        Some("") => (Level::Ok, "keycode 197 has no keysym (`dictate hotkey` is listening)".into()),
-        Some(syms) if syms.starts_with("F19") => (Level::Ok, "keysym F19 on keycode 197".into()),
-        _ => (Level::Warn, "keycode 197 is not F19 — configure your own press/release binding if needed".into()),
-    };
-    show(level, msg);
-    // A held key can autorepeat and re-fire the press binding; the pidfile
-    // guard survives it, but repeat-off for the key is preferable (bash
-    // parses the same xset 256-bit mask, LSB-first within each byte).
-    match autorepeat_197() {
-        None => show(Level::Warn, "could not parse the xset autorepeat mask".into()),
-        Some(true) => {
-            show(Level::Warn, "autorepeat is ON for keycode 197 — run: xset -r 197".into());
-            println!("        (disable repeat for this key in your input configuration)");
-        }
-        Some(false) => show(Level::Ok, "autorepeat off for keycode 197".into()),
-    }
-    // Duplicate `dictate hotkey` listeners both read XInput2 raw events and
-    // fire every action twice.
-    let hotkey_pids = state::hotkey_listener_pids(&uid_string());
-    match hotkey_pids.len() {
-        0 => {}
-        1 => show(Level::Ok, "single dictate hotkey listener".into()),
-        _ => show(
-            Level::Warn,
-            format!("duplicate dictate hotkey listeners running: {hotkey_pids:?}"),
-        ),
-    }
-    // Correction is optional (a failure pastes the whisper text), so its
-    // problems are warnings: they went unnoticed for a day on 2026-11-04.
-    if ctx.c("DICTATE_CORRECT", "0") == "1" {
-        match crate::correct::Corrector::from_config(&ctx.cfg, &ctx.terms()) {
-            Ok(c) => {
-                for (ok, msg) in c.health() {
-                    show(if ok { Level::Ok } else { Level::Warn }, format!("correct {msg}"));
-                }
-            }
-            Err(e) => show(Level::Warn, format!("correct {e:#}")),
-        }
-        match crate::correct::failure_streak(&ctx.state_dir()) {
-            None => show(Level::Ok, "correct last dictation was corrected".into()),
-            Some(s) => show(Level::Warn, format!("correct last {} dictation(s) pasted uncorrected: {}", s.count, s.error)),
-        }
-    }
-    rc
-}
-
-/// `Some(true)` when autorepeat is ON for keycode 197, `Some(false)` when
-/// off, `None` when the `xset` mask cannot be parsed.
-fn autorepeat_197() -> Option<bool> {
-    let out = std::process::Command::new("xset").arg("q").output().ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mask = crate::doctor::extract_xset_mask(&text)?;
-    crate::doctor::autorepeat_enabled_for_key(&mask, 197)
-}
-
-fn mic_present(mic: &str) -> bool {
-    let probe = if mic == "auto" {
-        std::process::Command::new("pactl").arg("get-default-source").output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .unwrap_or_default()
-    } else {
-        mic.to_string()
-    };
-    if probe.is_empty() {
-        return false;
-    }
-    std::process::Command::new("pactl").args(["list", "short", "sources"]).output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&probe))
-        .unwrap_or(false)
-}
-
-// ------------------------------------------------------------- level/meter
-
-/// `dictate level [secs]`: record, report peak/RMS with verdict.
-pub fn cmd_level(ctx: &Ctx, secs: u64) -> Result<()> {
-    println!("Recording {secs}s from:");
-    println!("  {}", ctx.mic());
-    println!("  channel {} of {}", ctx.chan(), ctx.channels());
-    println!("Speak normally, at your usual distance and volume…");
-    let raw = ctx.paths.datadir.join("dictate-level-raw.wav");
-    let tmp = ctx.paths.datadir.join("dictate-level.wav");
-    cap_secs(ctx, &raw, secs, ctx.channels())?;
-    ctx.audio().wav_to_mono16(&raw, &tmp, ctx.chan(), &ctx.log)?;
-    let (peak, rms) = audio::parse_astats_peak_rms(&astats_output(&tmp));
-    println!("\n  peak {:>8} dBFS", peak.map(|p| format!("{p:.1}")).unwrap_or_else(|| "?".into()));
-    println!("  rms  {:>8} dBFS\n", rms.map(|r| format!("{r:.1}")).unwrap_or_else(|| "?".into()));
-    print!("{}", level_verdict(peak.unwrap_or(-99.0), rms.unwrap_or(-99.0)));
-    if !ctx.c("DICTATE_FILTER", "").is_empty() {
-        println!("\n  after the '{}' chain it would measure:", ctx.c("DICTATE_FILTER", ""));
-        println!("{}", filtered_volumedetect(&tmp, &ctx.c("DICTATE_FILTER", "")));
-    }
-    println!("\n  kept at {} — play it back with: mpv {}", tmp.display(), tmp.display());
-    Ok(())
-}
-
-/// Bounded capture for `level`/`scan` (WAV output regardless of backend:
-/// `pw-record`'s default container, or ffmpeg `pcm_s16le` into `*.wav`).
-/// `channels` is explicit so `scan` records the pactl-detected width, not
-/// the configured single channel (bash `CHANNELS="$nch"`).
-fn cap_secs(ctx: &Ctx, dest: &Path, secs: u64, channels: u32) -> Result<()> {
-    let audio = ctx.audio();
-    // Recorder output joins the state log (bash `>>"$LOG" 2>&1`).
-    let logfile = || {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&ctx.log)
-            .ok()
-    };
-    if audio.use_pw_record() {
-        // `timeout -s INT` exits 124 after a successful timed capture;
-        // bash `cap_secs` ignores it (`|| true`). Spawn errors still fail.
-        let mut cmd = std::process::Command::new("timeout");
-        cmd.args(["-s", "INT", &secs.to_string(), "pw-record",
-                "--target", &ctx.mic(), "--rate", "48000",
-                "--channels", &channels.to_string(), "--format", "s16"])
-            .arg(dest);
-        if let Some(f) = logfile() {
-            cmd.stdout(std::process::Stdio::from(f));
-        }
-        if let Some(f) = logfile() {
-            cmd.stderr(std::process::Stdio::from(f));
-        }
-        cmd.status()?;
-        Ok(())
-    } else {
-        let mut cmd = std::process::Command::new("ffmpeg");
-        cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error",
-                "-f", "pulse", "-channels", &channels.to_string(),
-                "-i", &ctx.pulse_mic(), "-t", &secs.to_string(),
-                "-c:a", "pcm_s16le", "-y"])
-            .arg(dest);
-        if let Some(f) = logfile() {
-            cmd.stderr(std::process::Stdio::from(f));
-        }
-        let status = cmd.status()?;
-        if !audio::bounded_capture_ok(status) {
-            anyhow::bail!("dictate: capture failed");
-        }
-        Ok(())
-    }
-}
-
-fn astats_output(wav: &Path) -> String {
-    std::process::Command::new("ffmpeg")
-        .args(["-hide_banner", "-i"]).arg(wav)
-        .args(["-af", "astats=metadata=1", "-f", "null", "-"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
-        .unwrap_or_default()
-}
-
-/// Speech-capture verdict thresholds (bash `level` awk block).
-pub fn level_verdict(peak_db: f32, rms_db: f32) -> String {
-    let mut out = String::new();
-    if peak_db >= -1.0 {
-        out.push_str("  CLIPPING — the signal is hitting full scale and distorting.\n  Lower the input gain.\n");
-    } else if peak_db >= -12.0 {
-        out.push_str("  GOOD — healthy level with headroom. Nothing to fix.\n");
-    } else if peak_db >= -24.0 {
-        out.push_str("  QUIET but possibly usable. Consider moving closer or adjusting gain.\n");
-    } else if peak_db >= -36.0 {
-        out.push_str("  LOW — transcription may drop words. Move closer, adjust gain,\n  or try DICTATE_VAD_THRESHOLD=0.35.\n");
-    } else {
-        out.push_str("  TOO QUIET — below about -36 dBFS peak there is not enough\n  signal above the noise floor. Move closer, or use a mic with\n  a real preamp.\n");
-    }
-    if rms_db < -50.0 {
-        out.push_str("\n  (RMS below -50 suggests almost nothing was captured — check the\n   mic is the right device and not physically muted.)\n");
-    }
-    out
-}
-
-fn filtered_volumedetect(wav: &Path, filter: &str) -> String {
-    std::process::Command::new("ffmpeg")
-        .args(["-hide_banner", "-i"]).arg(wav)
-        .args(["-af", &format!("{filter},volumedetect"), "-f", "null", "-"])
-        .output()
-        .map(|o| {
-            let err = String::from_utf8_lossy(&o.stderr);
-            let mut s = String::new();
-            for line in err.lines() {
-                if line.contains("max_volume") {
-                    s.push_str(&format!("    peak{}\n", line[line.find("max_volume").unwrap() + 10..].trim_end()));
-                } else if line.contains("mean_volume") {
-                    s.push_str(&format!("    rms{}\n", line[line.find("mean_volume").unwrap() + 11..].trim_end()));
-                }
-            }
-            s
-        })
-        .unwrap_or_default()
-}
-
-/// `dictate meter`: live bar meter until Ctrl-C (raw PCM + per-chunk flush,
-/// never ffmpeg astats — AVIO buffering delays output ~9s, see bash notes).
-pub fn cmd_meter(ctx: &Ctx) -> Result<()> {
-    println!("Live level from {} (channel {} of {}) — Ctrl-C to stop",
-        ctx.mic(), ctx.chan(), ctx.channels());
-    println!("  -60       -48       -36       -24       -12        0");
-    let mut child = if ctx.audio().use_pw_record() {
-        std::process::Command::new("pw-record")
-            .args(["--target", &ctx.mic(), "--rate", "48000",
-                "--channels", &ctx.channels().to_string(),
-                "--format", "s16", "--container", "raw", "-"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()?
-    } else {
-        std::process::Command::new("ffmpeg")
-            .args(["-nostdin", "-hide_banner", "-loglevel", "error",
-                "-f", "pulse", "-channels", &ctx.channels().to_string(),
-                "-i", &ctx.pulse_mic(), "-ar", "48000", "-f", "s16le", "-"])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
-            .spawn()?
-    };
-    use std::io::Read;
-    let mut stdout = child.stdout.take().context("dictate: no recorder output")?;
-    let nch = ctx.channels() as usize;
-    let ch = ctx.chan() as usize;
-    let frame: usize = 4800 * nch * 2; // 0.1s at 48kHz
-    let mut buf = vec![0u8; frame];
-    let (mut peak_hold, mut hold) = (-99.0f64, 0i32);
-    loop {
-        let mut got = 0;
-        while got < frame {
-            match stdout.read(&mut buf[got..]) {
-                Ok(0) => break,
-                Ok(n) => got += n,
-                Err(_) => break,
-            }
-        }
-        if got < frame {
-            break;
-        }
-        let samples: Vec<i16> = buf[..got]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|b| i16::from_le_bytes([b[0], b[1]]))
-            .collect();
-        let chan: Vec<i16> = samples
-            .iter()
-            .skip(ch)
-            .step_by(nch.max(1))
-            .copied()
-            .collect();
-        if chan.is_empty() {
-            continue;
-        }
-        let pk = chan.iter().map(|v| v.unsigned_abs() as f64).fold(0.0f64, f64::max).max(1.0);
-        let rms = (chan.iter().map(|v| (*v as f64) * (*v as f64)).sum::<f64>() / chan.len() as f64).sqrt().max(1e-9);
-        let db = 20.0 * (rms / 32768.0).log10();
-        let dbp = 20.0 * (pk / 32768.0).log10();
-        hold -= 1;
-        if dbp > peak_hold || hold <= 0 {
-            peak_hold = dbp;
-            hold = 20;
-        }
-        let d = db.clamp(-60.0, 0.0);
-        let n = ((d + 60.0) / 60.0 * 50.0) as usize;
-        let mark = if dbp > -1.0 { "CLIP" } else if dbp > -12.0 { "hot" } else if dbp > -30.0 { "ok" } else { "quiet" };
-        print!("\r{:<50} {:6.1} dB  peak {:6.1}  {:<5}", "#".repeat(n), db, peak_hold, mark);
-        use std::io::Write;
-        let _ = std::io::stdout().flush();
-    }
-    println!();
-    let _ = child.kill();
-    Ok(())
-}
-
-// ------------------------------------------------------------------- serve
-
-/// Foreground resident whisper-server with warmup (for a systemd user unit).
-pub fn cmd_serve(ctx: &Ctx) -> Result<()> {
-    let server = ctx.server();
-    let port = server.rsplit(':').next().unwrap_or("8127").to_string();
-    let warm = ctx.paths.datadir.join("dictate-warm.wav");
-    let _ = std::process::Command::new("ffmpeg")
-        .args(["-nostdin", "-hide_banner", "-loglevel", "error",
-            "-f", "lavfi", "-i", "anullsrc=r=16000:cl=mono",
-            "-t", "1", "-c:a", "pcm_s16le", "-y"])
-        .arg(&warm).status();
-    // Warmup prober in background; exec server in foreground.
-    let server = ctx.server();
-    let lang = ctx.c("DICTATE_LANG", "auto");
-    let prompt = ctx.c("DICTATE_PROMPT", "");
-    let warm2 = warm.clone();
-    std::thread::spawn(move || {
-        for _ in 0..240 {
-            let probe = std::process::Command::new("curl")
-                .args(["-sf", "--max-time", "2", "-o", "/dev/null",
-                    &format!("{server}/inference"),
-                    "-F", &format!("file=@{}", warm2.display()),
-                    "-F", "response_format=json",
-                    "--form-string", &format!("language={lang}"),
-                    "--form-string", &format!("prompt={prompt}")])
-                .status().map(|s| s.success()).unwrap_or(false);
-            if probe {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(500));
-        }
-        eprintln!("server warm");
-    });
-    let status = std::process::Command::new("whisper-server")
-        .args(["-m", &ctx.model(), "--host", "127.0.0.1", "--port", &port,
-            "-t", &ctx.c("DICTATE_THREADS", "8"), "-nt", "-sns",
-            "-l", &ctx.c("DICTATE_LANG", "auto"),
-            "--prompt", &ctx.c("DICTATE_PROMPT", "")])
-        .status()?;
-    if !status.success() {
-        anyhow::bail!("dictate: whisper-server exited");
-    }
-    Ok(())
-}
-
-// -------------------------------------------------------------------- scan
-
-/// `dictate scan [secs]`: per-channel levels to find the mic input.
-pub fn cmd_scan(ctx: &Ctx, secs: u64) -> Result<()> {
-    let nch = pactl_source_channels(&ctx.mic()).unwrap_or_else(|| ctx.channels());
-    println!("Source : {}", ctx.mic());
-    println!("Channels: {nch}\n");
-    println!("SPEAK NORMALLY for {secs}s — talk continuously so quiet channels stand out.");
-    let tmp = ctx.paths.datadir.join("dictate-scan.wav");
-    // Record the detected width, not the configured channel: a 10-input
-    // interface must actually be captured at 10 channels (bash sets
-    // `CHANNELS="$nch"` before `cap_secs`).
-    cap_secs(ctx, &tmp, secs, nch)?;
-    println!();
-    for c in 0..nch {
-        let (peak, rms) = channel_astats(&tmp, c);
-        let (pk, rm) = (peak.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-inf".into()),
-            rms.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-inf".into()));
-        let note = match peak.unwrap_or(f32::NEG_INFINITY) {
-            v if v <= -85.0 => "  (nothing — dead input or gain at zero)",
-            v if v < -30.0 => "  (live preamp, no speech)",
-            _ => "  <-- SIGNAL, use this one",
-        };
-        let note = if peak.is_none() { "  (digital zero — channel not active)" } else { note };
-        println!("  ch{c:<2} peak {pk:>8}  rms {rm:>8}{note}");
-    }
-    println!("\n  Use the loudest channel with:  DICTATE_CHANNELS={nch} DICTATE_CHAN=<n> dictate level");
-    println!("  kept at {}", tmp.display());
-    Ok(())
-}
-
-fn pactl_source_channels(mic: &str) -> Option<u32> {
-    let o = std::process::Command::new("pactl").args(["list", "sources"]).output().ok()?;
-    pactl_channels_from(mic, &String::from_utf8_lossy(&o.stdout))
-}
-
-fn channel_astats(wav: &Path, chan: u32) -> (Option<f32>, Option<f32>) {
-    let o = std::process::Command::new("ffmpeg")
-        .args(["-hide_banner", "-i"]).arg(wav)
-        .args(["-af", &format!("pan=mono|c0=c{chan},astats=metadata=1"), "-f", "null", "-"])
-        .output();
-    match o {
-        Ok(o) => audio::parse_astats_peak_rms(&String::from_utf8_lossy(&o.stderr)),
-        Err(_) => (None, None),
-    }
-}
-
-// -------------------------------------------------------------------- bench
-
-/// `dictate bench [wav]`: every local whisper model + parakeet over one clip.
-/// Warmed first (cold Vulkan shader compile would swamp timing).
-pub fn cmd_bench(ctx: &Ctx, wav: Option<&str>) -> Result<()> {
-    let wav = wav.map(PathBuf::from).unwrap_or_else(|| ctx.paths.wav.clone());
-    if !wav.exists() {
-        anyhow::bail!("no audio at {} — run 'dictate level' first, or pass a wav", wav.display());
-    }
-    println!("audio: {}", wav.display());
-    let vols = std::process::Command::new("ffmpeg")
-        .args(["-hide_banner", "-i"]).arg(&wav)
-        .args(["-af", "volumedetect", "-f", "null", "-"])
-        .output().map(|o| String::from_utf8_lossy(&o.stderr).into_owned()).unwrap_or_default();
-    for line in vols.lines().filter(|l| l.contains("max_volume") || l.contains("mean_volume")) {
-        println!("  {line}");
-    }
-    println!();
-    let model_dir = Path::new(&ctx.model()).parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
-    let lang = ctx.c("DICTATE_LANG", "auto");
-    let prompt = ctx.c("DICTATE_PROMPT", "");
-    if let Ok(dir) = std::fs::read_dir(&model_dir) {
-        let mut models: Vec<PathBuf> = dir.filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                let n = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                n.starts_with("ggml-") && n.ends_with(".bin") && !n.contains("silero") && !n.contains("parakeet")
-            }).collect();
-        models.sort();
-        for m in models {
-            let name = m.file_stem().and_then(|n| n.to_str()).unwrap_or("?")
-                .trim_start_matches("ggml-").to_string();
-            // Warm.
-            let _ = std::process::Command::new("whisper-cli")
-                .args(["-m"]).arg(&m).args(["-f"]).arg(&wav)
-                .args(["-l", &lang, "-nt", "-np", "-sns"]).output();
-            let s = now_unix();
-            let out = std::process::Command::new("whisper-cli")
-                .args(["-m"]).arg(&m).args(["-f"]).arg(&wav)
-                .args(["-l", &lang, "-nt", "-np", "-sns", "--prompt", &prompt])
-                .output();
-            if let Ok(o) = out {
-                if o.status.success() {
-                    let t: String = String::from_utf8_lossy(&o.stdout)
-                        .chars().flat_map(|c| if c.is_whitespace() { Some(' ') } else { Some(c) }).collect();
-                    println!("  {name:<20} {:5.2}s  {}", now_unix() - s, t.trim());
-                }
-            }
-        }
-    }
-    // Same default model path as stop/doctor: an unset key still benches
-    // the standard model instead of silently skipping parakeet.
-    let pm = ctx.parakeet_model();
-    if Path::new(&pm).exists() {
-        let pc = ParakeetConfig { model: pm, threads: ctx.c("DICTATE_THREADS", "8").parse().unwrap_or(8), bin: "parakeet-cli".into() };
-        let _ = transcribe::transcribe_parakeet(&wav, &pc, &ctx.log);
-        let s = now_unix();
-        let txt = transcribe::transcribe_parakeet(&wav, &pc, &ctx.log).unwrap_or_default();
-        let t: String = txt.chars().flat_map(|c| if c.is_whitespace() { Some(' ') } else { Some(c) }).collect();
-        println!("  {:<20} {:5.2}s  {}", "parakeet-tdt-v3", now_unix() - s, t.trim());
-    }
-    println!("\n  Note: these run through whisper-cli, but dictation runs through");
-    println!("  whisper-cli and whisper-server can differ on the same audio.");
-    Ok(())
-}
-
-/// `dictate segbench <wav>...`: whisper on each whole clip against whisper on
-/// the segments the daemon would cut at its pauses (`segment::simulate_cuts`),
-/// without and with the previous text as context. Word errors are counted
-/// against the clip's reference: `transcript.elevenlabs.txt` beside it, else
-/// `transcript.corrected.txt`, else `transcript.txt`, else `<clip>.txt`. Prints one TSV row per clip
-/// and the totals; `-v` also prints the texts.
-pub fn cmd_segbench(ctx: &Ctx, wavs: &[PathBuf], verbose: bool) -> Result<()> {
-    use crate::correct::{edit_distance, words};
-    let pass = FinalPass::new(ctx, "bench");
-    let level: f32 = ctx.c("DICTATE_EARLY_LEVEL", "-30").parse().unwrap_or(-30.0);
-    let pause = ctx.c("DICTATE_EARLY_PAUSE_MS", "500").parse::<usize>().unwrap_or(500) * wav::RATE as usize / 1000;
-    let min = ctx.min_segment();
-    let mut total = [0usize; 4];
-    println!("clip\tsecs\tsegments\tref_words\twhole\tsegmented\tsegmented+context");
-    for path in wavs {
-        let samples = wav::read_mono16(path).with_context(|| format!("reading {}", path.display()))?;
-        let dir = path.parent().unwrap_or(Path::new("."));
-        let reference = ["transcript.elevenlabs.txt", "transcript.corrected.txt", "transcript.txt"].iter()
-            .map(|n| dir.join(n))
-            .chain([path.with_extension("txt")])
-            .find_map(|p| std::fs::read_to_string(p).ok());
-        let Some(reference) = reference else {
-            eprintln!("{}: no reference transcript, skipped", path.display());
-            continue;
-        };
-        let mut bounds = vec![0];
-        bounds.extend(crate::segment::simulate_cuts(&samples, level, pause, min));
-        let tail_speech = wav::peak_db(&samples[*bounds.last().unwrap()..]) >= level;
-        if tail_speech || bounds.len() == 1 {
-            bounds.push(samples.len());
-        }
-        let whole = text::clean_whisper_text(&pass.whisper(&samples)?);
-        let (mut plain, mut chained) = (String::new(), String::new());
-        for w in bounds.windows(2) {
-            let seg = &samples[w[0]..w[1]];
-            plain = crate::segment::join(&plain, &text::clean_whisper_text(&pass.recognize(seg, None)?));
-            let next = text::clean_whisper_text(&pass.recognize(seg, Some(&chained))?);
-            chained = crate::segment::join(&chained, &next);
-        }
-        let r = words(&reference);
-        let err = |t: &str| edit_distance(&r, &words(t));
-        let (e0, e1, e2) = (err(&whole), err(&plain), err(&chained));
-        let name = if path.file_name().is_some_and(|n| n == "audio.wav") { dir } else { path.as_path() };
-        println!("{}\t{:.1}\t{}\t{}\t{e0}\t{e1}\t{e2}", name.file_name().unwrap_or_default().to_string_lossy(),
-            samples.len() as f64 / wav::RATE as f64, bounds.len() - 1, r.len());
-        if verbose {
-            println!("  ref:     {}\n  whole:   {whole}\n  seg:     {plain}\n  seg+ctx: {chained}", reference.trim());
-        }
-        for (t, v) in total.iter_mut().zip([r.len(), e0, e1, e2]) {
-            *t += v;
-        }
-    }
-    let pct = |e: usize| 100.0 * e as f64 / total[0].max(1) as f64;
-    println!("total\t\t\t{}\t{} ({:.2}%)\t{} ({:.2}%)\t{} ({:.2}%)", total[0],
-        total[1], pct(total[1]), total[2], pct(total[2]), total[3], pct(total[3]));
-    Ok(())
 }
 
 // ------------------------------------------------------- preview worker
@@ -2653,26 +1700,6 @@ fn bytes_to_i16(data: &[u8]) -> Vec<i16> {
         .collect()
 }
 
-// Test seam for pactl parsing (same scan as `pactl_source_channels`).
-fn pactl_channels_from(mic: &str, text: &str) -> Option<u32> {
-    let mut cur = false;
-    for line in text.lines() {
-        if line.split_whitespace().next() == Some("Name:") {
-            cur = line.contains(mic);
-        }
-        if cur && line.contains("Sample Specification:") {
-            for tok in line.split_whitespace() {
-                if let Some(n) = tok.strip_suffix("ch") {
-                    if let Ok(v) = n.parse() {
-                        return Some(v);
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2684,24 +1711,6 @@ mod tests {
         assert!(is_silence(Some(-50.0), -45.0));
         assert!(!is_silence(Some(-40.0), -45.0));
         assert!(!is_silence(None, -45.0));
-    }
-
-    #[test]
-    fn level_verdict_thresholds() {
-        assert!(level_verdict(0.0, -20.0).contains("CLIPPING"));
-        assert!(level_verdict(-6.0, -20.0).contains("GOOD"));
-        assert!(level_verdict(-20.0, -30.0).contains("QUIET"));
-        assert!(level_verdict(-30.0, -40.0).contains("LOW"));
-        assert!(level_verdict(-50.0, -60.0).contains("TOO QUIET"));
-        assert!(level_verdict(-6.0, -60.0).contains("RMS below -50"));
-    }
-
-    #[test]
-    fn pactl_channel_parse() {
-        let out = "Source #1\n\tName: my-mic\n\tSample Specification: s16le 10ch 48000Hz\n";
-        // Name match required; fixture name differs from probe.
-        assert_eq!(pactl_channels_from("my-mic", out), Some(10));
-        assert_eq!(pactl_channels_from("other", out), None);
     }
 
     #[test]
