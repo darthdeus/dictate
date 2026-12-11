@@ -12,7 +12,8 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 use transcribe_cpp::{
-    Model, ParakeetStreamOptions, RunOptions, Session, StreamExtension, StreamOptions,
+    Model, ParakeetStreamOptions, RunOptions, Session, SessionOptions, StreamExtension,
+    StreamOptions,
 };
 
 /// Audio per `feed`: 160 ms, matching `daemon.rs` at right context 1.
@@ -23,6 +24,9 @@ const CHUNK_SAMPLES: usize = RATE as usize * CHUNK_MS / 1000;
 struct Args {
     /// Path to the streaming GGUF model (defaults to `DICTATE_STREAM_MODEL`).
     model: Option<String>,
+    /// CPU threads for the session (default: 1 on GPU backends, 0=auto on CPU).
+    #[arg(long)]
+    threads: Option<i32>,
 }
 
 fn stream_model(cfg: &config::Config, cli_model: Option<String>) -> String {
@@ -72,10 +76,16 @@ fn main() -> Result<()> {
 
     let t = Instant::now();
     let model = Model::load(&model_path).with_context(|| format!("loading {model_path}"))?;
-    let mut session = model.session()?;
+    let n_threads = args.threads.unwrap_or_else(|| {
+        if model.backend().eq_ignore_ascii_case("cpu") { 0 } else { 1 }
+    });
+    let mut session = model.session_with(&SessionOptions {
+        n_threads,
+        ..Default::default()
+    })?;
     warm_up(&mut session, right)?;
     eprintln!(
-        "stream-jsonl: {} on {} ready in {:.1}s (right={right})",
+        "stream-jsonl: {} on {} (threads={n_threads}) ready in {:.1}s (right={right})",
         model.arch(),
         model.backend(),
         t.elapsed().as_secs_f64(),

@@ -190,9 +190,10 @@ class Overlay(Gtk.Window):
         self.last_audio = None
         self.frame = 0
         self.full_w = max(560, min(1600, int(os.getenv("DICTATE_OSD_WIDTH", "960"))))
+        self.base_h = max(252, min(800, int(os.getenv("DICTATE_OSD_HEIGHT", "340"))))
         self.w = self.full_w
-        self.h = 252
-        self.target_h = 252
+        self.h = self.base_h
+        self.target_h = self.base_h
         self.monitor_rect = None
         self.accent = BRIGHT
         self.size = max(18, min(40, int(os.getenv("DICTATE_OSD_SIZE", "28"))))
@@ -210,7 +211,10 @@ class Overlay(Gtk.Window):
         self.timer_id = None
         self.timer_ms = None
         self._in_timer = False
-        self._last_offset = None
+        self._applied_size = None
+        self._applied_pos = None
+        self._applied_shape = None
+        self._clickable = False
         self._monitor = None
         self._attach_monitor()
         GLib.idle_add(self._initial_tick)
@@ -245,22 +249,20 @@ class Overlay(Gtk.Window):
         phase = self.state.get("phase", "recording")
         if phase in ("recording", "processing"):
             return True
-        now = time.monotonic()
-        remaining = self.state.get("expires", 0) - time.time()
         if not self.motion:
-            return remaining <= 0.05
-        return (now - self.born) < 0.25 or remaining < 0.22
+            return False
+        return (time.monotonic() - self.changed) < 0.16
 
     def _desired_interval_ms(self):
-        if self.grid is not None and self.grid.get_visible():
-            return 33
         if self.get_visible():
             if self._is_animating():
-                return 33
+                return 50
             remaining = self.state.get("expires", 0) - time.time()
-            # Sleep until the exit animation (or 1 s max to keep raised).
-            until_exit = max(0.033, remaining - 0.18 if self.motion else remaining)
-            return int(max(33, min(1000, until_exit * 1000)))
+            # Sleep until expiry (capped at 1 s) — no window-move exit animation.
+            return int(max(50, min(1000, max(0.05, remaining) * 1000)))
+        if self.grid is not None and self.grid.get_visible():
+            # LayerGrid is static; Gio.FileMonitor wakes immediately on change.
+            return 500
         if self._monitor is not None:
             if self.idle_exit_secs > 0:
                 return int(max(250, min(1000, self.idle_exit_secs * 250)))
@@ -310,13 +312,17 @@ class Overlay(Gtk.Window):
         # focus-follows-mouse. Set before the first map, not after showing.
         # Use Gtk.Widget's API so GTK preserves the region when mapping and
         # applying style; setting only Gdk.Window's region gets overwritten.
-        self.input_shape_combine_region(cairo.Region())
-        win.set_pass_through(True)
+        self.input_shape_combine_region(None if self._clickable else cairo.Region())
+        win.set_pass_through(not self._clickable)
         self.reshape()
 
     def clickable(self, on):
         """Only the finished card takes clicks (to dismiss it); the live
         panel stays click-through."""
+        on = bool(on)
+        if on == self._clickable:
+            return
+        self._clickable = on
         self.input_shape_combine_region(None if on else cairo.Region())
         if self.get_realized():
             self.get_window().set_pass_through(not on)
@@ -328,14 +334,34 @@ class Overlay(Gtk.Window):
         return True
 
     def allocated(self, _, allocation):
-        if allocation.height != self.h:
+        if allocation.height != self.h or allocation.width != self.w:
+            self.w = allocation.width
             self.h = allocation.height
             if self.get_realized():
                 self.reshape()
 
     def reshape(self):
-        # Rebuild the silhouette after resizing; preserve the empty input shape.
+        # Rebuild the silhouette only when dimensions actually change; each
+        # X11 ShapeCombine stalls uncomposited NVIDIA Vulkan present by ~83 ms.
+        if not self.get_realized():
+            return
+        size = (self.w, self.h)
+        if size == self._applied_shape:
+            return
+        self._applied_shape = size
         self.get_window().shape_combine_region(silhouette(self.w, self.h), 0, 0)
+
+    def _apply_size(self, w, h):
+        size = (int(w), int(h))
+        if size != self._applied_size:
+            self._applied_size = size
+            self.resize(size[0], size[1])
+
+    def _apply_pos(self, x, y):
+        pos = (int(x), int(y))
+        if pos != self._applied_pos:
+            self._applied_pos = pos
+            self.move(pos[0], pos[1])
 
     def position(self):
         rect = monitor_rect(self)
@@ -349,10 +375,7 @@ class Overlay(Gtk.Window):
             self.x = rect.x + (rect.width-self.w)//2
             # Top center, growing down: the middle of the screen is where you work.
             self.base_y = rect.y + 24
-        if self.get_realized():
-            self.reshape()
         self.y = min(self.base_y, rect.y+rect.height-24-self.target_h)
-        self.move(self.x, self.y - (18 if self.motion else 0))
 
     def measure(self, text, size):
         layout = self.area.create_pango_layout(text)
@@ -427,19 +450,26 @@ class Overlay(Gtk.Window):
                 text_height = 0
             desired = min(int(self.monitor_rect.height*0.5), text_height + foot + 86)
             self.target_h = desired
+            self.h = desired
             self.y = self.base_y
-            self.resize(self.w, self.target_h)
-            self.move(self.x, self.y)
-            if self.get_realized():
-                self.reshape()
+            self._apply_size(self.w, self.target_h)
+            self._apply_pos(self.x, self.y)
+            self.reshape()
             return
         limit = max(252, int(self.monitor_rect.height*0.75))
-        desired = min(limit, max(252, text_height+139))
-        # Don't shrink and shift paragraphs when the model revises wording.
-        self.target_h = desired if reset else max(self.target_h, desired)
+        floor_h = min(limit, self.base_h)
+        desired = min(limit, max(floor_h, text_height+139))
+        # Start with generous vertical room and grow in coarse steps so wrapping
+        # lines don't trigger per-line X11 ConfigureWindow/ShapeCombine stalls.
+        if reset:
+            self.target_h = desired
+        elif desired > self.target_h:
+            self.target_h = min(limit, max(desired, self.target_h + 220))
+        self.h = self.target_h
         self.y = min(self.base_y, self.monitor_rect.y+self.monitor_rect.height-24-self.target_h)
-        self.resize(self.w, self.target_h)
-        self.move(self.x, self.y)
+        self._apply_size(self.w, self.target_h)
+        self._apply_pos(self.x, self.y)
+        self.reshape()
 
     def tick(self):
         now = time.monotonic()
@@ -464,15 +494,17 @@ class Overlay(Gtk.Window):
                         self.born = now
                         self.levels = [0.0] * 36
                     reset = not self.get_visible() or (state["phase"] == "recording" and not was_recording)
-                    if self.get_visible() and compact(state) != compact(previous):
-                        # The panel becomes the card (or back): move it, as if new.
-                        self.hide()
+                    mode_changed = self.get_visible() and compact(state) != compact(previous)
                     if not self.get_visible():
                         self.born = now
-                        self._last_offset = None
                         self.position()
                         self.fit_text(reset=True)
                         self.show_all()
+                    elif mode_changed:
+                        # Reposition/resize in place instead of unmap+map to avoid extra X11 stalls.
+                        self.born = now
+                        self.position()
+                        self.fit_text(reset=True)
                     else:
                         self.fit_text(reset=reset)
         except (OSError, ValueError, KeyError):
@@ -481,27 +513,14 @@ class Overlay(Gtk.Window):
             remaining = self.state.get("expires", 0) - time.time()
             if remaining <= 0:
                 self.hide()
-                self._last_offset = None
                 self.last_seen = now
             else:
                 phase = self.state.get("phase", "recording")
-                age = now-self.born
-                offset = -18 * max(0, 1-age/0.22)**3
-                if remaining < 0.16:
-                    offset = 12 * (1-remaining/0.16)**2
-                rounded_offset = round(offset)
-                if self.motion and rounded_offset != self._last_offset:
-                    self.move(self.x, self.y + rounded_offset)
-                    self._last_offset = rounded_offset
                 if phase in ("recording", "processing"):
                     self.sample_audio()
                     self.area.queue_draw()
-                elif state_updated or (self.motion and (age < 0.25 or remaining < 0.22)):
+                elif state_updated or (self.motion and (now - self.changed) < 0.16):
                     self.area.queue_draw()
-                # Keep above newly mapped windows without changing input focus.
-                if state_updated or phase not in ("recording", "processing") or self.frame % 30 == 0:
-                    if self.get_window() is not None:
-                        self.get_window().raise_()
                 self.frame += 1
         elif self.idle_exit_secs > 0 and now-self.last_seen > self.idle_exit_secs:
             Gtk.main_quit()
@@ -689,6 +708,7 @@ class LayerGrid(Gtk.Window):
         self.w = 2*self.CELL_W+3*self.GAP
         self.h = self.HEAD+3*self.CELL_H+4*self.GAP
         self.set_default_size(self.w, self.h)
+        self._applied_pos = None
         area = Gtk.DrawingArea()
         area.connect("draw", self.draw)
         self.add(area)
@@ -742,7 +762,10 @@ class LayerGrid(Gtk.Window):
             rect = monitor_rect(self)
             panel_right = rect.x+(rect.width+self.overlay.full_w)//2
             x = min(panel_right+24, rect.x+rect.width-self.w-24)
-            self.move(x, rect.y+24)
+            pos = (x, rect.y+24)
+            if pos != self._applied_pos:
+                self._applied_pos = pos
+                self.move(pos[0], pos[1])
             self.show_all()
         elif not active and self.get_visible():
             self.hide()

@@ -47,8 +47,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use transcribe_cpp::{
-    Model, ParakeetStreamOptions, RunOptions, Session, StreamExtension, StreamOptions,
-    TimestampKind, TranscriptStyle,
+    Model, ParakeetStreamOptions, RunOptions, Session, SessionOptions, StreamExtension,
+    StreamOptions, TimestampKind, TranscriptStyle,
 };
 
 use crate::overlay::{JsonFileOverlay, OverlayBackend, OverlayMessage, Phase};
@@ -176,12 +176,16 @@ pub struct FinalEngine {
 }
 
 impl FinalEngine {
-    pub fn load(model_path: &Path, lang: &str, style: &str) -> Result<Self> {
+    pub fn load(model_path: &Path, lang: &str, style: &str, n_threads: Option<i32>) -> Result<Self> {
         let model = Model::load(model_path)
             .with_context(|| format!("loading final model {}", model_path.display()))?;
         let arch = model.arch().to_string();
         let backend = model.backend().to_string();
-        let mut session = model.session()?;
+        let threads = n_threads.unwrap_or_else(|| default_final_threads(&backend));
+        let mut session = model.session_with(&SessionOptions {
+            n_threads: threads,
+            ..Default::default()
+        })?;
         let lang_opt = (!lang.is_empty() && lang != "auto").then(|| lang.to_string());
         let style_val = parse_transcript_style(style);
         // Compile Vulkan encoder/decoder pipelines across short, medium, and
@@ -290,6 +294,35 @@ fn stream_model(ctx: &Ctx) -> String {
     })
 }
 
+/// Default CPU threads for streaming preview: 1 when running on a GPU backend
+/// (avoids spawning and hybrid-polling 8 worker threads per 160 ms chunk in
+/// transcribe.cpp's RNN-T decoder), or 0 (library auto) on CPU-only systems.
+fn default_stream_threads(backend: &str) -> i32 {
+    if backend.eq_ignore_ascii_case("cpu") {
+        0
+    } else {
+        1
+    }
+}
+
+/// Default CPU threads for the resident offline final model: cap to 4 on GPU
+/// backends so CPU-fallback ops (e.g. Cohere pre-encode depthwise convs) don't
+/// starve interactive/game threads; 0 (library auto) on CPU-only systems.
+fn default_final_threads(backend: &str) -> i32 {
+    if backend.eq_ignore_ascii_case("cpu") {
+        0
+    } else {
+        4
+    }
+}
+
+fn configured_threads(ctx: &Ctx, key: &str) -> Option<i32> {
+    ctx.cfg
+        .get(key)
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .filter(|&n| n >= 0)
+}
+
 /// Lookahead of the streaming model: 0, 1, 6 or 13 frames (80, 160, 560,
 /// 1120 ms). More lookahead is a little more accurate and that much slower.
 fn right_context(ctx: &Ctx) -> i32 {
@@ -342,14 +375,25 @@ pub fn run(load_ctx: &dyn Fn() -> Result<Ctx>) -> Result<()> {
     let ctx = load_ctx()?;
     let t = Instant::now();
     let model = Model::load(stream_model(&ctx)).with_context(|| format!("loading {}", stream_model(&ctx)))?;
-    let mut session = Some(model.session()?);
+    let stream_threads = configured_threads(&ctx, "DICTATE_STREAM_THREADS")
+        .unwrap_or_else(|| default_stream_threads(&model.backend()));
+    let mut session = Some(model.session_with(&SessionOptions {
+        n_threads: stream_threads,
+        ..Default::default()
+    })?);
     warm_up(session.as_mut().unwrap(), right_context(&ctx))?;
-    eprintln!("dictate daemon: {} on {} ready in {:.1}s", model.arch(), model.backend(), t.elapsed().as_secs_f64());
+    eprintln!(
+        "dictate daemon: {} on {} (threads={stream_threads}) ready in {:.1}s",
+        model.arch(),
+        model.backend(),
+        t.elapsed().as_secs_f64()
+    );
 
     let final_engine = if ctx.c("DICTATE_FINAL", "whisper") == "transcribe" {
         let path = PathBuf::from(ctx.final_model());
         let tf = Instant::now();
-        match FinalEngine::load(&path, &ctx.c("DICTATE_LANG", "auto"), &ctx.final_style()) {
+        let final_threads = configured_threads(&ctx, "DICTATE_FINAL_THREADS");
+        match FinalEngine::load(&path, &ctx.c("DICTATE_LANG", "auto"), &ctx.final_style(), final_threads) {
             Ok(eng) => {
                 eprintln!(
                     "dictate daemon: final {} ({}) on {} ready in {:.1}s",
@@ -802,13 +846,14 @@ fn process_capture(
     let overlay = Publisher { ctx, level_path, stop };
     overlay.show_as(&listening_label("Listening", target_label.as_deref()), "", "");
 
+    let live_stream = ctx.c("DICTATE_STREAM", "1") == "1";
     let (run, opts) = boosted_stream(ctx);
-    let mut stream = session.stream(&run, &opts)?;
+    let mut stream = if live_stream { Some(session.stream(&run, &opts)?) } else { None };
     let mut audio: Vec<i16> = Vec::with_capacity(RATE as usize * 60);
     let mut early = EarlyWorker::with_engine(ctx, final_engine.clone());
     let fixes = crate::boost::PreviewFixes::load();
     let max_lag = preview_max_lag(ctx);
-    let mut preview_paused = false;
+    let mut preview_paused = !live_stream;
     let mut preview_pauses = 0usize;
     let mut preview_prefix = String::new();
     let mut kept_after_stop = 0usize;
@@ -837,16 +882,19 @@ fn process_capture(
         };
         for (_, start) in ready_marks {
             match (start, instruction) {
-                (true, None) => instruction = Some((audio.len(), stream.text().committed.len())),
+                (true, None) => {
+                    let before = stream.as_ref().map_or(0, |s| s.text().committed.len());
+                    instruction = Some((audio.len(), before));
+                }
                 (false, Some((from, _))) => {
                     instruction = None;
                     editor.apply(ctx, &mut audio, from, final_engine.clone());
                     // What follows the cut is a fresh dictation.
                     early = EarlyWorker::with_engine(ctx, final_engine.clone());
                     preview_prefix.clear();
-                    if stop.get().is_none() {
+                    if stop.get().is_none() && live_stream {
                         drop(stream);
-                        stream = session.stream(&run, &opts)?;
+                        stream = Some(session.stream(&run, &opts)?);
                         preview_paused = false;
                     }
                 }
@@ -864,49 +912,69 @@ fn process_capture(
             continue;
         }
         redraw |= editor.poll();
-        if should_pause_preview(max_lag, preview_paused, instruction.is_some(), queue_wait) {
-            let t = stream.text();
-            let live = format!("{}{}", t.committed, t.tentative);
-            preview_prefix = crate::segment::join(&preview_prefix, &live);
-            preview_paused = true;
-            preview_pauses += 1;
-            redraw = true;
-        } else if should_resume_preview(preview_paused, queue_wait) {
-            drop(stream);
-            stream = session.stream(&run, &opts)?;
-            if let Some((_, before)) = &mut instruction {
-                *before = 0;
+        if live_stream {
+            if should_pause_preview(max_lag, preview_paused, instruction.is_some(), queue_wait) {
+                if let Some(s) = stream.as_ref() {
+                    let t = s.text();
+                    let live = format!("{}{}", t.committed, t.tentative);
+                    preview_prefix = crate::segment::join(&preview_prefix, &live);
+                }
+                preview_paused = true;
+                preview_pauses += 1;
+                redraw = true;
+            } else if should_resume_preview(preview_paused, queue_wait) {
+                drop(stream);
+                stream = Some(session.stream(&run, &opts)?);
+                if let Some((_, before)) = &mut instruction {
+                    *before = 0;
+                }
+                preview_paused = false;
+                redraw = true;
             }
-            preview_paused = false;
-            redraw = true;
         }
-        let t = stream.text();
-        let (live_committed, live_tentative) =
-            combine_preview(&preview_prefix, preview_paused, &t.committed, &t.tentative);
+        let (live_committed, live_tentative) = match stream.as_ref() {
+            Some(s) => {
+                let t = s.text();
+                combine_preview(&preview_prefix, preview_paused, &t.committed, &t.tentative)
+            }
+            None => (preview_prefix.clone(), String::new()),
+        };
         // The instruction is not dictation: pause passes skip it.
         let early_changed = instruction.is_none() && early.heard(&audio, &live_committed, &live_tentative);
         let stream_changed = if preview_paused {
             false
-        } else {
+        } else if let Some(s) = stream.as_mut() {
             let pcm: Vec<f32> = mono.iter().map(|&s| s as f32 / 32768.0).collect();
-            let update = stream.feed(&pcm)?;
+            let update = s.feed(&pcm)?;
             update.committed_changed || update.tentative_changed
+        } else {
+            false
         };
         if stream_changed || early_changed || redraw {
-            let t = stream.text();
             match instruction {
                 Some((_, before)) => {
-                    let said = format!("{}{}", t.committed.get(before..).unwrap_or(""), t.tentative);
+                    let said = match stream.as_ref() {
+                        Some(s) => {
+                            let t = s.text();
+                            format!("{}{}", t.committed.get(before..).unwrap_or(""), t.tentative)
+                        }
+                        None => String::new(),
+                    };
                     overlay.show_as("Edit instruction", &editor.text(), &fixes.apply(&said));
                 }
                 None => {
-                    let (live_committed, live_tentative) =
-                        combine_preview(&preview_prefix, preview_paused, &t.committed, &t.tentative);
+                    let (live_committed, live_tentative) = match stream.as_ref() {
+                        Some(s) => {
+                            let t = s.text();
+                            combine_preview(&preview_prefix, preview_paused, &t.committed, &t.tentative)
+                        }
+                        None => (preview_prefix.clone(), String::new()),
+                    };
                     let (committed, tentative) = early.preview(&live_committed, &live_tentative);
                     let committed = crate::segment::join(&editor.text(), &fixes.apply(&committed));
                     let label = if editor.pending() {
                         "Applying edit".to_string()
-                    } else if preview_paused {
+                    } else if preview_paused && live_stream {
                         listening_label("Listening (catching up)", target_label.as_deref())
                     } else {
                         listening_label("Listening", target_label.as_deref())
@@ -1920,5 +1988,22 @@ mod tests {
         let fallback = request_transcribe(&c.paths, Path::new("/tmp/a.wav"), 0, "en", "clean");
         assert!(fallback.is_none());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn thread_defaults_avoid_cpu_pool_storm_on_gpu_backends() {
+        assert_eq!(default_stream_threads("Vulkan0"), 1);
+        assert_eq!(default_stream_threads("MTL0"), 1);
+        assert_eq!(default_stream_threads("CPU"), 0);
+        assert_eq!(default_stream_threads("cpu"), 0);
+        assert_eq!(default_final_threads("Vulkan0"), 4);
+        assert_eq!(default_final_threads("CPU"), 0);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let c = ctx_with(tmp.path(), "", 0, &[("DICTATE_STREAM_THREADS", "2"), ("DICTATE_FINAL_THREADS", "3")]);
+        assert_eq!(configured_threads(&c, "DICTATE_STREAM_THREADS"), Some(2));
+        assert_eq!(configured_threads(&c, "DICTATE_FINAL_THREADS"), Some(3));
+        let bad = ctx_with(tmp.path(), "", 0, &[("DICTATE_STREAM_THREADS", "-1")]);
+        assert_eq!(configured_threads(&bad, "DICTATE_STREAM_THREADS"), None);
     }
 }
