@@ -20,10 +20,47 @@ if (( ! if_changed )); then
     nix-shell --run 'cargo build --release --locked --target-dir target'
 fi
 
+# Services run a copy outside target/, so `cargo clean` cannot break dictation.
+# The dictate-overlay link beside it leads the binary back to this checkout's
+# renderer, and records which checkout owns the installed copy.
 binary=$PWD/target/release/dictate
-if [[ ! -x $binary || ! $binary -ef $HOME/.local/bin/dictate ]]; then
-    exit 0
-fi
+command_link=$HOME/.local/bin/dictate
+install_dir=${DICTATE_INSTALL_DIR:-$HOME/.local/lib/dictate}
+installed=$install_dir/dictate
+
+# Set `live` to the file the dictate command runs. Fail when the command
+# belongs to another checkout or there is no build to deploy.
+find_live() {
+    local overlay=$install_dir/dictate-overlay
+    [[ -x $binary ]] || return 1
+    if [[ $binary -ef $command_link ]]; then
+        live=$binary
+    elif [[ $(readlink -m -- "$command_link") == "$(readlink -m -- "$installed")" ]]; then
+        [[ ! -L $overlay || ! -e $overlay || $overlay -ef $PWD/bin/dictate-overlay ]] || return 1
+        live=$installed
+    else
+        return 1
+    fi
+}
+
+install_outdated() {
+    ! cmp -s -- "$binary" "$installed" ||
+        [[ ! $install_dir/dictate-overlay -ef $PWD/bin/dictate-overlay ]]
+}
+
+# Rename into place: a running executable cannot be overwritten, and a failed
+# copy must leave the previous binary usable.
+install_binary() {
+    mkdir -p -- "$install_dir"
+    install_tmp=$(mktemp -- "$install_dir/.dictate.XXXXXX")
+    trap 'rm -f -- "$install_tmp"' EXIT
+    cp -- "$binary" "$install_tmp"
+    chmod 755 -- "$install_tmp"
+    ln -sfn -- "$PWD/bin/dictate-overlay" "$install_dir/dictate-overlay"
+    mv -f -- "$install_tmp" "$installed"
+}
+
+find_live || exit 0
 
 candidates=(dictate-daemon.service dictate-hotkey.service)
 if (( reload_all )); then
@@ -37,7 +74,7 @@ collect_outdated_units() {
     units=()
     for unit in "${candidates[@]}"; do
         pid=$(systemctl --user show --property=MainPID --value "$unit")
-        if [[ $pid != 0 && -e /proc/$pid/exe && ! $binary -ef /proc/$pid/exe ]]; then
+        if [[ $pid != 0 && -e /proc/$pid/exe && ! $live -ef /proc/$pid/exe ]]; then
             units+=("$unit")
         fi
     done
@@ -57,7 +94,7 @@ collect_outdated_overlays() {
 
 collect_outdated_units
 collect_outdated_overlays
-if (( ${#units[@]} == 0 && ${#overlays[@]} == 0 )); then
+if (( ${#units[@]} == 0 && ${#overlays[@]} == 0 )) && ! install_outdated; then
     exit 0
 fi
 
@@ -87,8 +124,10 @@ while :; do
     sleep 0.5
 done
 
-if [[ ! -x $binary || ! $binary -ef $HOME/.local/bin/dictate ]]; then
-    exit 0
+# The build may have changed, or been cleaned, while waiting.
+find_live || exit 0
+if install_outdated; then
+    install_binary
 fi
 
 collect_outdated_units
