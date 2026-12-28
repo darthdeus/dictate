@@ -588,6 +588,7 @@ fn record_without_daemon(ctx: &Ctx) -> Result<()> {
         anyhow::bail!("cannot preserve the previous recording; see {}", ctx.log.display());
     }
     let _ = std::fs::remove_file(&ctx.paths.raw);
+    archive_unfinished(ctx);
     std::fs::write(&ctx.paths.startfile, crate::history::local_iso_now())?;
     let rec_pid = ctx.audio().start_capture(
         &ctx.paths.raw,
@@ -596,7 +597,12 @@ fn record_without_daemon(ctx: &Ctx) -> Result<()> {
         ctx.max_secs(),
     )?;
     ctx.state.set_pid(rec_pid)?;
-    notify(ctx, "\u{1f3a4} recording\u{2026}", "", ctx.max_secs() * 1000);
+    let title = if crate::audio::mic_missing(&ctx.mic()) {
+        format!("\u{1f3a4} {}", crate::audio::MIC_MISSING)
+    } else {
+        "\u{1f3a4} recording\u{2026}".to_string()
+    };
+    notify(ctx, &title, "", ctx.max_secs() * 1000);
 
     // Preview needs the resident server; whisper-cli per tick would reload
     // the model every tick and fall behind.
@@ -671,6 +677,26 @@ fn recover_abandoned(ctx: &Ctx) -> Result<()> {
     let _ = std::fs::remove_file(&ctx.paths.raw);
     let _ = std::fs::remove_file(&ctx.paths.startfile);
     Ok(())
+}
+
+/// Puts the clip of a daemon that died, and whose key release never came, in
+/// the history before the next recording takes its place.
+pub(crate) fn archive_unfinished(ctx: &Ctx) {
+    let wav = ctx.paths.datadir.join(format!("dictate-recovered-{}.wav", file_stamp()));
+    let log = |what: String| append_log(&ctx.log, &format!("{} {what}", crate::history::local_iso_now()));
+    match daemon::save_unfinished_clip(&ctx.paths, &wav) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => return log(format!("warning: could not save an unfinished recording: {e:#}")),
+    }
+    let channel = format!("{}/{}", ctx.chan(), ctx.channels());
+    match ctx.history.archive_audio_unpruned(&wav, "recovered-after-crash", &[("mic", &ctx.mic()), ("channel", &channel)]) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&wav);
+            log("saved an unfinished recording in the history".into());
+        }
+        Err(e) => log(format!("warning: history unavailable ({e:#}); unfinished recording kept at {}", wav.display())),
+    }
 }
 
 fn file_stamp() -> String {
@@ -823,12 +849,20 @@ pub fn cmd_stop(ctx: &Ctx) -> Result<()> {
             return finish_stop(ctx, early, locked, ticket);
         }
         Some(r) if r.starts_with("error") => {
-            let _ = std::fs::remove_file(&ctx.paths.startfile);
             append_log(&ctx.log, &format!("dictate daemon: {r}"));
+            if rescue_clip(ctx) {
+                return finish_stop(ctx, None, locked, ticket);
+            }
+            let _ = std::fs::remove_file(&ctx.paths.startfile);
             notify(ctx, "dictate: recording failed", r.trim_start_matches("error "), 4000);
             return Ok(());
         }
-        // "idle" or no daemon: this recording, if any, is the per-process one.
+        // "idle" or no daemon, but a recording was running: the daemon died
+        // during it (and may be back), or it is the per-process one.
+        _ if ctx.paths.pidfile.exists() && rescue_clip(ctx) => {
+            let _ = std::fs::remove_file(&ctx.paths.pidfile);
+            return finish_stop(ctx, None, locked, ticket);
+        }
         _ => {}
     }
     // No pidfile != not recording (orphan sweep, like bash).
@@ -888,6 +922,28 @@ pub fn cmd_stop(ctx: &Ctx) -> Result<()> {
     }
 
     finish_stop(ctx, None, locked, ticket)
+}
+
+/// Puts what a dead or failed daemon had recorded in `Paths::wav`.
+fn rescue_clip(ctx: &Ctx) -> bool {
+    let rescued = daemon::save_unfinished_clip(&ctx.paths, &ctx.paths.wav).unwrap_or_else(|e| {
+        append_log(&ctx.log, &format!("warning: could not save the unfinished recording: {e:#}"));
+        false
+    });
+    if rescued {
+        append_log(&ctx.log, &format!("{} the daemon did not finish this recording; transcribing what it had", crate::history::local_iso_now()));
+        // Left by an older dictation: neither belongs to this one.
+        let _ = std::fs::remove_file(early_pass_path(&ctx.paths));
+        let _ = std::fs::remove_file(daemon::edit_base_path(&ctx.paths));
+        ctx.mark("recorder_stopped");
+        notify(ctx, "\u{23f3} Transcribing", "", 30000);
+    }
+    rescued
+}
+
+/// Why nothing was heard, when the configured microphone is unplugged.
+fn missing_mic_note(ctx: &Ctx) -> Option<String> {
+    crate::audio::mic_missing(&ctx.mic()).then(|| format!("your microphone is not connected: {}", ctx.mic()))
 }
 
 /// The rest of `stop` once `Paths::wav` holds the clip: archive, transcribe,
@@ -984,12 +1040,18 @@ fn finish_stop(
             return Err(e);
         }
         Ok(TextOutcome::Silence(peak)) => {
-            notify(ctx, "dictate: silence",
-                &format!("peak {} dBFS", peak.map(|p| format!("{p:.1}")).unwrap_or_else(|| "?".into())), 1800);
+            match missing_mic_note(ctx) {
+                Some(note) => notify(ctx, "dictate: silence", &note, 6000),
+                None => notify(ctx, "dictate: silence",
+                    &format!("peak {} dBFS", peak.map(|p| format!("{p:.1}")).unwrap_or_else(|| "?".into())), 1800),
+            }
             return Ok(());
         }
         Ok(TextOutcome::NoSpeech) => {
-            notify(ctx, "dictate: no speech detected", "", 2500);
+            match missing_mic_note(ctx) {
+                Some(note) => notify(ctx, "dictate: no speech detected", &note, 6000),
+                None => notify(ctx, "dictate: no speech detected", "", 2500),
+            }
             return Ok(());
         }
         Ok(TextOutcome::Noise(text)) => {

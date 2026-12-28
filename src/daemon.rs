@@ -63,6 +63,25 @@ pub fn socket_path(paths: &Paths) -> PathBuf {
     paths.rundir.join("dictate-daemon.sock")
 }
 
+/// The clip so far as mono PCM, for the overlay's level meter. It outlives a
+/// daemon that dies or fails mid-recording, so those words are not lost.
+fn clip_path(paths: &Paths) -> PathBuf {
+    paths.rundir.join("dictate-stream.pcm")
+}
+
+/// Moves the clip an ended or failed daemon left behind to the wav `to`;
+/// false when there is none. Only call this when no daemon is recording.
+pub fn save_unfinished_clip(paths: &Paths, to: &Path) -> Result<bool> {
+    let clip = clip_path(paths);
+    let Ok(bytes) = std::fs::read(&clip) else { return Ok(false) };
+    let samples: Vec<i16> = bytes.as_chunks::<2>().0.iter().map(|c| i16::from_le_bytes(*c)).collect();
+    if !samples.is_empty() {
+        wav::write_mono16(to, &samples)?;
+    }
+    let _ = std::fs::remove_file(&clip);
+    Ok(!samples.is_empty())
+}
+
 /// Sends one request; `None` when no daemon is listening.
 pub fn request(paths: &Paths, line: &str) -> Option<String> {
     let mut s = UnixStream::connect(socket_path(paths)).ok()?;
@@ -346,6 +365,8 @@ struct Recording {
     pidfile: PathBuf,
     stop: Arc<OnceLock<Instant>>,
     wav: PathBuf,
+    /// `clip_path`, deleted once `wav` holds the recording.
+    clip: PathBuf,
     early_path: PathBuf,
     edit_base: PathBuf,
     /// Timestamp edit requests and retarget flags from the socket thread.
@@ -362,6 +383,8 @@ type EditMarks = Mutex<VecDeque<(Instant, bool)>>;
 struct LiveSignals {
     edits: EditMarks,
     retarget: AtomicBool,
+    /// The configured microphone is not connected.
+    mic_missing: AtomicBool,
 }
 
 /// `dictate daemon`: serve until killed. `load_ctx` is called per recording,
@@ -679,6 +702,8 @@ fn start(
         Ok(lock) => lock,
         Err(err) => return Err((session, err)),
     };
+    // This recording reuses the file.
+    crate::pipeline::archive_unfinished(&ctx);
     let recorder_started = Instant::now();
     let (child, preroll) = match standby {
         Some(s) if s.usable(&ctx) => {
@@ -708,6 +733,15 @@ fn start(
     let flag_seen = stop.clone();
     let signals = Arc::new(LiveSignals::default());
     let live_signals = signals.clone();
+    // Beside the recording: asking must not delay it.
+    let (mic, log, mic_signals) = (ctx.mic(), ctx.log.clone(), signals.clone());
+    std::thread::spawn(move || {
+        if crate::audio::mic_missing(&mic) {
+            append_log(&log, &format!("{} daemon: {mic} is not connected; recording from another microphone", crate::history::local_iso_now()));
+            mic_signals.mic_missing.store(true, Ordering::SeqCst);
+        }
+    });
+    let clip = clip_path(&ctx.paths);
     let thread = std::thread::spawn(move || {
         let mut session = session;
         let recorder = Recorder { child, preroll, started: recorder_started, channels, chan };
@@ -721,7 +755,7 @@ fn start(
         }
         (session, res)
     });
-    Ok(Recording { recorder, _reload_lock: reload_lock, pidfile, stop, wav, early_path, edit_base, signals, thread })
+    Ok(Recording { recorder, _reload_lock: reload_lock, pidfile, stop, wav, clip, early_path, edit_base, signals, thread })
 }
 
 fn stop(r: Recording) -> (Session, String) {
@@ -733,6 +767,7 @@ fn stop(r: Recording) -> (Session, String) {
     let _ = std::fs::remove_file(&r.pidfile);
     let reply = match res.and_then(|(audio, early, base)| {
         wav::write_mono16(&r.wav, &audio)?;
+        let _ = std::fs::remove_file(&r.clip);
         if let Some(base) = base {
             std::fs::write(&r.edit_base, base)?;
         }
@@ -755,6 +790,7 @@ fn cancel(r: Recording) -> Session {
     crate::state::send_int(r.recorder);
     let (session, _) = r.thread.join().expect("dictate daemon: capture thread panicked");
     let _ = std::fs::remove_file(&r.pidfile);
+    let _ = std::fs::remove_file(&r.clip);
     session
 }
 
@@ -787,8 +823,7 @@ fn read_recorder(
     chan: usize,
     max_samples: usize,
     chunks: Sender<AudioChunk>,
-    mut level: Option<std::fs::File>,
-    stop: &OnceLock<Instant>,
+    mut clip: Option<std::fs::File>,
 ) -> std::io::Result<RecorderRead> {
     let frame = channels * 2;
     let mut buf = vec![0u8; RATE as usize * CHUNK_MS / 1000 * frame];
@@ -813,7 +848,7 @@ fn read_recorder(
             .map(|f| i16::from_le_bytes([f[2 * chan], f[2 * chan + 1]]))
             .collect();
         if !mono.is_empty() {
-            if let Some(f) = level.as_mut().filter(|_| stop.get().is_none()) {
+            if let Some(f) = clip.as_mut() {
                 let bytes: Vec<u8> = mono.iter().flat_map(|s| s.to_le_bytes()).collect();
                 let _ = f.write_all(&bytes);
             }
@@ -912,13 +947,11 @@ fn capture(
     let out = std::io::Cursor::new(before).chain(out);
     let recorder_pid = child.id();
     let max_samples = (ctx.max_secs() as usize).saturating_mul(RATE as usize);
-    // Selected channel as mono PCM, tailed by the overlay's level meter.
-    let level_path = ctx.paths.rundir.join("dictate-stream.pcm");
+    let level_path = clip_path(&ctx.paths);
     let level = std::fs::File::create(&level_path).ok();
     let (sender, chunks) = mpsc::channel();
-    let reader_stop = stop.clone();
     let reader = std::thread::spawn(move || {
-        let result = read_recorder(out, channels, chan, max_samples, sender, level, &reader_stop);
+        let result = read_recorder(out, channels, chan, max_samples, sender, level);
         let _ = child.kill();
         let _ = child.wait();
         result
@@ -928,7 +961,6 @@ fn capture(
         crate::state::send_int(recorder_pid);
     }
     let read = reader.join().expect("dictate daemon: recorder reader panicked");
-    let _ = std::fs::remove_file(&level_path);
     let captured = captured?;
     let read = read.context("reading recorder audio")?;
     if stop.get().is_none() {
@@ -971,7 +1003,9 @@ fn process_capture(
     let setup_started = Instant::now();
     let mut target_label = read_target_label(&ctx.paths.rundir);
     let overlay = Publisher { ctx, level_path, stop };
-    overlay.show_as(&listening_label("Listening", target_label.as_deref()), "", "");
+    let mut mic_missing = signals.mic_missing.load(Ordering::SeqCst);
+    let listening = |missing: bool| if missing { crate::audio::MIC_MISSING } else { "Listening" };
+    overlay.show_as(&listening_label(listening(mic_missing), target_label.as_deref()), "", "");
 
     let live_stream = ctx.c("DICTATE_STREAM", "1") == "1";
     let (run, opts) = (RunOptions::default(), stream_options(right_context(ctx)));
@@ -1000,6 +1034,10 @@ fn process_capture(
         let mut redraw = false;
         if signals.retarget.swap(false, Ordering::SeqCst) {
             target_label = read_target_label(&ctx.paths.rundir);
+            redraw = true;
+        }
+        if !mic_missing && signals.mic_missing.load(Ordering::SeqCst) {
+            mic_missing = true;
             redraw = true;
         }
         let ready_marks = {
@@ -1104,7 +1142,7 @@ fn process_capture(
                     } else if preview_paused && live_stream {
                         listening_label("Listening (catching up)", target_label.as_deref())
                     } else {
-                        listening_label("Listening", target_label.as_deref())
+                        listening_label(listening(mic_missing), target_label.as_deref())
                     };
                     overlay.show_as(&label, &committed, &fixes.apply(&tentative));
                 }
@@ -1557,8 +1595,7 @@ mod tests {
         writer.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
         let (sender, chunks) = mpsc::channel();
         let samples = 1_000_123;
-        let stop = OnceLock::new();
-        let reader = std::thread::spawn(move || read_recorder(input, 2, 1, samples + 1, sender, None, &stop));
+        let reader = std::thread::spawn(move || read_recorder(input, 2, 1, samples + 1, sender, None));
 
         // Larger than the socket buffer, with an incomplete final frame.
         // The preview takes nothing off the queue until the recorder reaches EOF.
@@ -1576,34 +1613,29 @@ mod tests {
     fn recorder_caps_the_queued_audio_at_the_sample_limit() {
         let input = [2u8, 0].repeat(5);
         let (sender, chunks) = mpsc::channel();
-        let stop = OnceLock::new();
-        let read = read_recorder(input.as_slice(), 1, 0, 3, sender, None, &stop).unwrap();
+        let read = read_recorder(input.as_slice(), 1, 0, 3, sender, None).unwrap();
         assert_eq!(read.samples, 3);
         assert_eq!(chunks.into_iter().next().unwrap().mono, vec![2; 3]);
     }
 
     #[test]
-    fn recorder_writes_level_meter_until_stop() {
+    fn a_clip_left_by_a_dead_daemon_becomes_a_wav_once() {
         let tmp = tempfile::tempdir().unwrap();
-        let input = [1u8, 0, 2, 0].repeat(4);
-
-        let live_path = tmp.path().join("live.pcm");
-        let live_file = std::fs::File::create(&live_path).unwrap();
+        let paths = ctx(tmp.path(), "", 0).paths;
+        let file = std::fs::File::create(clip_path(&paths)).unwrap();
         let (sender, chunks) = mpsc::channel();
-        let stop = OnceLock::new();
-        let read = read_recorder(input.as_slice(), 2, 1, 4, sender, Some(live_file), &stop).unwrap();
-        assert_eq!(read.samples, 4);
+        read_recorder([1u8, 0, 2, 0].repeat(4).as_slice(), 2, 1, 9, sender, Some(file)).unwrap();
         assert_eq!(chunks.into_iter().flat_map(|c| c.mono).collect::<Vec<_>>(), vec![2; 4]);
-        assert_eq!(std::fs::read(&live_path).unwrap(), [2u8, 0].repeat(4));
 
-        let stopped_path = tmp.path().join("stopped.pcm");
-        let stopped_file = std::fs::File::create(&stopped_path).unwrap();
-        let (sender, chunks) = mpsc::channel();
-        let _ = stop.set(Instant::now());
-        let read = read_recorder(input.as_slice(), 2, 1, 4, sender, Some(stopped_file), &stop).unwrap();
-        assert_eq!(read.samples, 4);
-        assert_eq!(chunks.into_iter().flat_map(|c| c.mono).collect::<Vec<_>>(), vec![2; 4]);
-        assert!(std::fs::read(&stopped_path).unwrap().is_empty());
+        let to = tmp.path().join("saved.wav");
+        assert!(save_unfinished_clip(&paths, &to).unwrap());
+        assert_eq!(wav::read_mono16(&to).unwrap(), vec![2; 4]);
+        assert!(!save_unfinished_clip(&paths, &to).unwrap());
+
+        // A wav that cannot be written keeps the clip.
+        std::fs::write(clip_path(&paths), [1u8, 0]).unwrap();
+        assert!(save_unfinished_clip(&paths, &tmp.path().join("gone/x.wav")).is_err());
+        assert!(clip_path(&paths).exists());
     }
 
     #[test]

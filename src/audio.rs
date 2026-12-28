@@ -294,9 +294,38 @@ fn log_path() -> PathBuf {
         .join("dictate/dictate.log")
 }
 
+/// Shown instead of "Listening" when `mic_missing`.
+pub const MIC_MISSING: &str = "Your mic is not connected \u{2014} using another";
+
+/// Whether the configured source is not there. PipeWire then records from the
+/// default source without a word. False when it cannot tell.
+pub fn mic_missing(mic: &str) -> bool {
+    // A number is a PipeWire serial or id, which may change its meaning.
+    if mic == "auto" || mic.starts_with('@') || mic.parse::<u32>().is_ok() {
+        return false;
+    }
+    std::process::Command::new("pactl").args(["list", "short", "sources"]).output()
+        .is_ok_and(|o| o.status.success() && !lists_source(&String::from_utf8_lossy(&o.stdout), mic))
+}
+
+/// `mic` may also name a sink, which is recorded through its monitor.
+fn lists_source(listing: &str, mic: &str) -> bool {
+    listing.lines().filter_map(|l| l.split('\t').nth(1))
+        .any(|name| name == mic || name.strip_suffix(".monitor") == Some(mic))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sources_are_matched_by_whole_name() {
+        let listing = "39\tspeakers.monitor\tPipeWire\ts16le\tIDLE\n76\tusb-mic\tPipeWire\ts32le\tRUNNING\n";
+        assert!(lists_source(listing, "usb-mic"));
+        assert!(lists_source(listing, "speakers"));
+        assert!(!lists_source(listing, "usb"));
+        assert!(!mic_missing("auto"));
+    }
 
     fn proc_audio() -> ProcessAudio {
         ProcessAudio {

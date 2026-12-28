@@ -250,6 +250,12 @@ Nemotron preview when queue lag exceeds the threshold so audio capture and
 release stay fast. Without the daemon, `start`/`stop` record per process with a
 whisper snapshot preview.
 
+If the daemon dies mid-recording, releasing the key still transcribes what it
+had recorded; when the release never comes, the next dictation first puts that
+audio in the history as `recovered-after-crash`. When `DICTATE_MIC` is not
+connected, PipeWire records from the default source, and the overlay says so
+while you speak.
+
 The correction asks Qwen on Groq; when that request fails (the free tier's
 daily limit answers 429) it asks the same model on OpenRouter
 (`OPENROUTER_API_KEY` in keys.env; providers `DICTATE_CORRECT_FALLBACK_PROVIDERS`,

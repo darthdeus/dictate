@@ -35,6 +35,8 @@
 
 use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 use x11rb::connection::{Connection, RequestConnection as _};
@@ -316,6 +318,8 @@ pub fn run() -> Result<()> {
     // The talk key being held: whether its stop ends the sentence, since
     // when, and its binding.
     let mut held: Option<(u32, bool, Instant, String)> = None;
+    // Set on its release, which ends the watch on its recording.
+    let mut released = Arc::new(AtomicBool::new(true));
     // The layer key being held, and the edit key.
     let mut layer: Option<u32> = None;
     let mut editing: Option<u32> = None;
@@ -348,6 +352,10 @@ pub fn run() -> Result<()> {
                             let sentence = sentence || shift_held(&conn, root);
                             held = Some((e.detail, sentence, Instant::now(), action.name()));
                             spawn(&exe, &["start"]);
+                            released = Arc::new(AtomicBool::new(false));
+                            if let Some(p) = paths.clone() {
+                                watch_recording(p, released.clone());
+                            }
                         }
                         // Logged on release, with the time held.
                     }
@@ -372,6 +380,7 @@ pub fn run() -> Result<()> {
                     daemon("edit-end");
                 }
                 if let Some((key, sentence, since, name)) = held.take_if(|h| h.0 == e.detail) {
+                    released.store(true, Ordering::SeqCst);
                     let sentence = sentence || shift_held(&conn, root);
                     if sentence {
                         spawn(&exe, &["stop", "--sentence"]);
@@ -477,6 +486,30 @@ fn spawn(exe: &std::path::Path, args: &[&str]) {
         if let Some(why) = failure {
             eprintln!("dictate hotkey: {cmd}: {why}");
             crate::pipeline::alert_from_env(&format!("dictate: could not run dictate {cmd}"), &format!("{why} — run: dictate doctor"));
+        }
+    });
+}
+
+/// Says so when the recorder dies along with the daemon while the key is
+/// held: with the daemon gone, nobody else can.
+fn watch_recording(paths: crate::paths::Paths, released: Arc<AtomicBool>) {
+    std::thread::spawn(move || {
+        let mut recording = false;
+        while !released.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(300));
+            if crate::state::read_live_pid(&paths.pidfile).is_some() {
+                recording = true;
+            } else if recording {
+                // Without its pidfile it was cancelled; a live daemon reports
+                // the end of its recorder itself.
+                let reported = !paths.pidfile.exists()
+                    || std::os::unix::net::UnixStream::connect(crate::daemon::socket_path(&paths)).is_ok();
+                if !reported && !released.load(Ordering::SeqCst) {
+                    crate::pipeline::alert_from_env("dictate: recording stopped",
+                        "the dictation service or its recorder ended; release the key to transcribe what it caught");
+                }
+                return;
+            }
         }
     });
 }
