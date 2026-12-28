@@ -1518,7 +1518,7 @@ pub(crate) fn transcribe_to_text(ctx: &Ctx, wav: &Path, entry: Option<&Path>, mo
 
 enum FinalTranscribe {
     /// Inside `dictate-daemon`: call the resident model directly in memory.
-    InProcess(std::sync::Arc<daemon::FinalEngine>),
+    InProcess(std::sync::Arc<daemon::FinalModel>),
     /// In CLI `stop`/`replay`/`segbench`: ask the resident daemon over its socket.
     Daemon(Box<Paths>),
 }
@@ -1575,11 +1575,11 @@ impl FinalPass {
     }
 
     /// Same as [`Self::new`], optionally attaching the daemon's resident
-    /// in-process `FinalEngine` so pause/edit passes avoid socket/WAV I/O.
+    /// in-process `FinalModel` so pause/edit passes avoid socket/WAV I/O.
     pub fn with_engine(
         ctx: &Ctx,
         purpose: &'static str,
-        engine: Option<std::sync::Arc<daemon::FinalEngine>>,
+        model: Option<std::sync::Arc<daemon::FinalModel>>,
     ) -> Self {
         let meter = crate::usage::Meter::new(&ctx.state_dir(), &ctx.cfg, purpose);
         let lang = ctx.c("DICTATE_LANG", "auto");
@@ -1601,8 +1601,8 @@ impl FinalPass {
                 .map_err(|e| format!("{e:#}")));
         let final_mode = ctx.c("DICTATE_FINAL", "whisper");
         let transcribe = ctx.uses_final_model().then(|| {
-            let backend = match engine {
-                Some(eng) => FinalTranscribe::InProcess(eng),
+            let backend = match model {
+                Some(model) => FinalTranscribe::InProcess(model),
                 None => FinalTranscribe::Daemon(Box::new(ctx.paths.clone())),
             };
             (backend, lang, ctx.final_style())
@@ -1674,7 +1674,7 @@ impl FinalPass {
         }
         if let Some((backend, lang, style)) = &self.transcribe {
             let res = match backend {
-                FinalTranscribe::InProcess(eng) => Some(eng.transcribe(samples, lang, style)),
+                FinalTranscribe::InProcess(model) => Some(model.transcribe(samples, lang, style)),
                 FinalTranscribe::Daemon(paths) => {
                     use std::sync::atomic::{AtomicU64, Ordering};
                     static REQ: AtomicU64 = AtomicU64::new(0);

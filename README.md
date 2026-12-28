@@ -227,6 +227,10 @@ wrapper and `python3 bench/check-learn-cli.py` for real installed Codex/Claude
 drafts in a private Xvfb/tmux session. The latter submits no messages and uses
 separate dictation/clipboard/runtime state.
 
+As the ElevenLabs fallback, `DICTATE_FINAL_MODEL` takes no VRAM until a request
+fails. Whisper recognizes that clip while the daemon loads the model, which then
+stays for the next failures.
+
 With `dictate daemon` running, the live preview comes from the Nemotron
 streaming model (transcribe.cpp, `DICTATE_STREAM_MODEL`), and the final pass
 (whisper, `DICTATE_FINAL=transcribe` with a resident offline `transcribe.cpp`

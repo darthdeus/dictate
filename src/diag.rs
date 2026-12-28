@@ -169,6 +169,7 @@ pub fn cmd_doctor(ctx: &Ctx) -> i32 {
         }
         match crate::daemon::request(&ctx.paths, "final-status").as_deref() {
             Some("loading") => show(Level::Ok, "daemon: the final model is still loading; dictation already works".into()),
+            Some("on-demand") => show(Level::Ok, "daemon: the fallback model loads when ElevenLabs fails".into()),
             Some(s) if s.starts_with("ok ") => {
                 show(Level::Ok, format!("final daemon resident: {}", s.trim_start_matches("ok ")));
             }

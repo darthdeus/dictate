@@ -259,6 +259,88 @@ impl FinalEngine {
     }
 }
 
+/// The resident offline model and when it loads. As the final recognizer it
+/// loads when the daemon starts. As the ElevenLabs fallback it stays out of
+/// VRAM until a request needs it: that request gets an error, so whisper takes
+/// that one clip, and the model is loaded and kept for the next ones.
+pub struct FinalModel {
+    path: PathBuf,
+    lang: String,
+    style: String,
+    threads: Option<i32>,
+    log: PathBuf,
+    asked: AtomicBool,
+    engine: OnceLock<Option<FinalEngine>>,
+}
+
+impl FinalModel {
+    /// `None` when the configuration has no use for the model.
+    fn for_ctx(ctx: &Ctx) -> Option<Arc<Self>> {
+        if !ctx.uses_final_model() {
+            return None;
+        }
+        let model = Arc::new(Self {
+            path: PathBuf::from(ctx.final_model()),
+            lang: ctx.c("DICTATE_LANG", "auto"),
+            style: ctx.final_style(),
+            threads: configured_threads(ctx, "DICTATE_FINAL_THREADS"),
+            log: ctx.log.clone(),
+            asked: AtomicBool::new(false),
+            engine: OnceLock::new(),
+        });
+        if ctx.c("DICTATE_FINAL", "whisper") == "transcribe" {
+            model.start_loading();
+        }
+        Some(model)
+    }
+
+    /// In the background: it takes several times as long as the preview model
+    /// and dictation can go on without it.
+    fn start_loading(self: &Arc<Self>) {
+        if self.asked.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let model = Arc::clone(self);
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            let engine = FinalEngine::load(&model.path, &model.lang, &model.style, model.threads);
+            let msg = match &engine {
+                Ok(eng) => format!(
+                    "dictate daemon: final {} ({}) on {} ready in {:.1}s",
+                    eng.arch(),
+                    model.path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
+                    eng.backend(),
+                    t.elapsed().as_secs_f64()
+                ),
+                Err(e) => format!("dictate daemon: could not load final model {}: {e:#}", model.path.display()),
+            };
+            eprintln!("{msg}");
+            if engine.is_err() {
+                append_log(&model.log, &msg);
+            }
+            let _ = model.engine.set(engine.ok());
+        });
+    }
+
+    pub fn transcribe(self: &Arc<Self>, samples: &[i16], lang: &str, style: &str) -> Result<String> {
+        self.start_loading();
+        match self.engine.get() {
+            Some(Some(engine)) => engine.transcribe(samples, lang, style),
+            Some(None) => anyhow::bail!("the final model could not be loaded"),
+            None => anyhow::bail!("the final model is still loading"),
+        }
+    }
+
+    fn status(&self) -> String {
+        match self.engine.get() {
+            Some(Some(eng)) => format!("ok {} ({} on {})", eng.model_path().display(), eng.arch(), eng.backend()),
+            Some(None) => "none".to_string(),
+            None if self.asked.load(Ordering::SeqCst) => "loading".to_string(),
+            None => "on-demand".to_string(),
+        }
+    }
+}
+
 /// Asks the resident daemon to recognize `wav[from_sample..]` using its warm
 /// in-VRAM final model (`DICTATE_FINAL=transcribe`). Returns `None` if no
 /// daemon is running or it does not understand `transcribe`, so the caller can
@@ -290,12 +372,12 @@ pub fn request_transcribe(
     parsed.err.map(|e| Err(anyhow::anyhow!("{e}")))
 }
 
-fn handle_transcribe_request(mut conn: UnixStream, engine: Arc<FinalEngine>, req: TranscribeReq) {
+fn handle_transcribe_request(mut conn: UnixStream, model: Arc<FinalModel>, req: TranscribeReq) {
     let res = wav::read_mono16(Path::new(&req.wav)).and_then(|samples| {
         if req.from_sample >= samples.len() {
             return Ok(String::new());
         }
-        engine.transcribe(&samples[req.from_sample..], &req.language, &req.style)
+        model.transcribe(&samples[req.from_sample..], &req.language, &req.style)
     });
     let reply = match res {
         Ok(text) => TranscribeReply { ok: Some(text), err: None },
@@ -407,39 +489,7 @@ pub fn run(load_ctx: &dyn Fn() -> Result<Ctx>) -> Result<()> {
         t.elapsed().as_secs_f64()
     );
 
-    // In the background: it takes several times as long as the preview model
-    // and dictation can start without it.
-    let final_slot: Arc<OnceLock<Option<Arc<FinalEngine>>>> = Arc::new(OnceLock::new());
-    if ctx.uses_final_model() {
-        let path = PathBuf::from(ctx.final_model());
-        let (lang, style) = (ctx.c("DICTATE_LANG", "auto"), ctx.final_style());
-        let final_threads = configured_threads(&ctx, "DICTATE_FINAL_THREADS");
-        let (slot, log) = (final_slot.clone(), ctx.log.clone());
-        std::thread::spawn(move || {
-            let tf = Instant::now();
-            let engine = match FinalEngine::load(&path, &lang, &style, final_threads) {
-                Ok(eng) => {
-                    eprintln!(
-                        "dictate daemon: final {} ({}) on {} ready in {:.1}s",
-                        eng.arch(),
-                        path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
-                        eng.backend(),
-                        tf.elapsed().as_secs_f64()
-                    );
-                    Some(Arc::new(eng))
-                }
-                Err(e) => {
-                    let msg = format!("dictate daemon: could not load final model {}: {e:#}", path.display());
-                    eprintln!("{msg}");
-                    append_log(&log, &msg);
-                    None
-                }
-            };
-            let _ = slot.set(engine);
-        });
-    } else {
-        let _ = final_slot.set(None);
-    }
+    let final_model = FinalModel::for_ctx(&ctx);
 
     let sock = socket_path(&ctx.paths);
     let _ = std::fs::remove_file(&sock);
@@ -453,19 +503,18 @@ pub fn run(load_ctx: &dyn Fn() -> Result<Ctx>) -> Result<()> {
             continue;
         }
         let trimmed = line.trim();
-        let final_engine = final_slot.get().cloned().flatten();
         if let Some(payload) = trimmed.strip_prefix("transcribe ") {
             match serde_json::from_str::<TranscribeReq>(payload) {
-                Ok(req) => match &final_engine {
-                    Some(engine) => {
-                        let engine = Arc::clone(engine);
-                        std::thread::spawn(move || handle_transcribe_request(conn, engine, req));
+                Ok(req) => match &final_model {
+                    Some(model) => {
+                        let model = Arc::clone(model);
+                        std::thread::spawn(move || handle_transcribe_request(conn, model, req));
                         continue;
                     }
                     None => {
                         if let Ok(json) = serde_json::to_string(&TranscribeReply {
                             ok: None,
-                            err: Some("no resident final model loaded in daemon".into()),
+                            err: Some("the daemon has no final model".into()),
                         }) {
                             let _ = writeln!(conn, "{json}");
                         }
@@ -520,7 +569,7 @@ pub fn run(load_ctx: &dyn Fn() -> Result<Ctx>) -> Result<()> {
                         session = Some(s);
                         format!("error {e:#}")
                     }
-                    Ok(c) => match start(c, s, final_engine.clone(), standby.take()) {
+                    Ok(c) => match start(c, s, final_model.clone(), standby.take()) {
                         Ok(r) => {
                             recording = Some(r);
                             "ok".to_string()
@@ -562,11 +611,7 @@ pub fn run(load_ctx: &dyn Fn() -> Result<Ctx>) -> Result<()> {
                 }
             },
             "status" => if recording.is_some() { "recording" } else { "idle" }.to_string(),
-            "final-status" => match &final_engine {
-                Some(eng) => format!("ok {} ({} on {})", eng.model_path().display(), eng.arch(), eng.backend()),
-                None if final_slot.get().is_none() => "loading".to_string(),
-                None => "none".to_string(),
-            },
+            "final-status" => final_model.as_ref().map_or_else(|| "none".to_string(), |m| m.status()),
             other => format!("error unknown request {other:?}"),
         };
         let _ = writeln!(conn, "{reply}");
@@ -700,7 +745,7 @@ fn warm_up(session: &mut Session, right: i32) -> Result<()> {
 fn start(
     ctx: Ctx,
     session: Session,
-    final_engine: Option<Arc<FinalEngine>>,
+    final_model: Option<Arc<FinalModel>>,
     standby: Option<Standby>,
 ) -> std::result::Result<Recording, (Session, anyhow::Error)> {
     let channels = ctx.channels() as usize;
@@ -755,7 +800,7 @@ fn start(
     let thread = std::thread::spawn(move || {
         let mut session = session;
         let recorder = Recorder { child, preroll, started: recorder_started, channels, chan };
-        let res = capture(&ctx, &mut session, recorder, flag, &live_signals, final_engine);
+        let res = capture(&ctx, &mut session, recorder, flag, &live_signals, final_model);
         if let Err(e) = &res {
             append_log(&ctx.log, &format!("dictate daemon: capture failed: {e:#}"));
             // Say so while the key is held, not after a minute of talking.
@@ -946,7 +991,7 @@ fn capture(
     recorder: Recorder,
     stop: Arc<OnceLock<Instant>>,
     signals: &LiveSignals,
-    final_engine: Option<Arc<FinalEngine>>,
+    final_model: Option<Arc<FinalModel>>,
 ) -> Result<Captured> {
     let Recorder { mut child, preroll, started: recorder_started, channels, chan } = recorder;
     let (out, before) = match preroll {
@@ -966,7 +1011,7 @@ fn capture(
         let _ = child.wait();
         result
     });
-    let captured = process_capture(ctx, session, chunks, &level_path, &stop, signals, final_engine);
+    let captured = process_capture(ctx, session, chunks, &level_path, &stop, signals, final_model);
     if captured.is_err() && !reader.is_finished() {
         crate::state::send_int(recorder_pid);
     }
@@ -1008,7 +1053,7 @@ fn process_capture(
     level_path: &Path,
     stop: &OnceLock<Instant>,
     signals: &LiveSignals,
-    final_engine: Option<Arc<FinalEngine>>,
+    final_model: Option<Arc<FinalModel>>,
 ) -> Result<Captured> {
     let setup_started = Instant::now();
     let mut target_label = read_target_label(&ctx.paths.rundir);
@@ -1021,7 +1066,7 @@ fn process_capture(
     let (run, opts) = (RunOptions::default(), stream_options(right_context(ctx)));
     let mut stream = if live_stream { Some(session.stream(&run, &opts)?) } else { None };
     let mut audio: Vec<i16> = Vec::with_capacity(RATE as usize * 60);
-    let mut early = EarlyWorker::with_engine(ctx, final_engine.clone());
+    let mut early = EarlyWorker::with_engine(ctx, final_model.clone());
     let fixes = crate::boost::PreviewFixes::load();
     let max_lag = preview_max_lag(ctx);
     let mut preview_paused = !live_stream;
@@ -1063,9 +1108,9 @@ fn process_capture(
                 }
                 (false, Some((from, _))) => {
                     instruction = None;
-                    editor.apply(ctx, &mut audio, from, final_engine.clone());
+                    editor.apply(ctx, &mut audio, from, final_model.clone());
                     // What follows the cut is a fresh dictation.
-                    early = EarlyWorker::with_engine(ctx, final_engine.clone());
+                    early = EarlyWorker::with_engine(ctx, final_model.clone());
                     preview_prefix.clear();
                     if stop.get().is_none() && live_stream {
                         drop(stream);
@@ -1164,8 +1209,8 @@ fn process_capture(
     }
     // Released while still speaking the instruction: it ends here.
     if let Some((from, _)) = instruction {
-        editor.apply(ctx, &mut audio, from, final_engine.clone());
-        early = EarlyWorker::with_engine(ctx, final_engine);
+        editor.apply(ctx, &mut audio, from, final_model.clone());
+        early = EarlyWorker::with_engine(ctx, final_model);
     }
     // No `stream.finalize()`: its text would be unused, and it took up to
     // 640 ms of the release (2026-10-22). Dropping the stream resets it.
@@ -1197,13 +1242,13 @@ impl Editor {
         ctx: &Ctx,
         audio: &mut Vec<i16>,
         from: usize,
-        final_engine: Option<Arc<FinalEngine>>,
+        final_model: Option<Arc<FinalModel>>,
     ) {
         let dictation = audio[..from].to_vec();
         let instruction: Vec<i16> = audio.drain(..).skip(from).collect();
         // Edits apply in order: this one starts from the previous result.
         let previous = self.wait();
-        let pass = FinalPass::with_engine(ctx, "edit", final_engine);
+        let pass = FinalPass::with_engine(ctx, "edit", final_model);
         // In the background while you keep talking: waiting beats losing it.
         let corrector = crate::correct::Corrector::from_config(&ctx.cfg, &ctx.terms()).map(|c| crate::correct::Corrector {
             timeout: c.timeout.max(Duration::from_secs(8)),
@@ -1342,10 +1387,10 @@ impl EarlyWorker {
         Self::with_engine(ctx, None)
     }
 
-    fn with_engine(ctx: &Ctx, final_engine: Option<Arc<FinalEngine>>) -> Self {
+    fn with_engine(ctx: &Ctx, final_model: Option<Arc<FinalModel>>) -> Self {
         let on = ctx.c("DICTATE_EARLY", "1") == "1";
         Self {
-            pass: on.then(|| Arc::new(FinalPass::with_engine(ctx, "early", final_engine))),
+            pass: on.then(|| Arc::new(FinalPass::with_engine(ctx, "early", final_model))),
             incremental: ctx.c("DICTATE_INCREMENTAL", "1") == "1",
             correct: ctx.c("DICTATE_EARLY_CORRECT", "1") == "1",
             level: ctx.c("DICTATE_EARLY_LEVEL", "-30").parse().unwrap_or(-30.0),
@@ -2183,6 +2228,27 @@ mod tests {
         let fallback = request_transcribe(&c.paths, Path::new("/tmp/a.wav"), 0, "en", "clean");
         assert!(fallback.is_none());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn the_elevenlabs_fallback_loads_only_when_a_request_needs_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model = |mode: &str| {
+            let extra = [("DICTATE_FINAL", mode), ("DICTATE_FINAL_MODEL", "/nonexistent/final.gguf")];
+            FinalModel::for_ctx(&ctx_with(tmp.path(), "", 0, &extra))
+        };
+        assert!(model("whisper").is_none());
+        assert_ne!(model("transcribe").unwrap().status(), "on-demand");
+
+        let fallback = model("elevenlabs").unwrap();
+        assert_eq!(fallback.status(), "on-demand");
+        assert!(fallback.transcribe(&[0; 1600], "en", "clean").is_err());
+        let asked = Instant::now();
+        while fallback.engine.get().is_none() {
+            assert!(asked.elapsed() < Duration::from_secs(20), "the request did not load the model");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(fallback.status(), "none");
     }
 
     #[test]
