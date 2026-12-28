@@ -705,6 +705,7 @@ fn start(
     let edit_base = edit_base_path(&ctx.paths);
     let _ = std::fs::remove_file(&edit_base);
     let flag = stop.clone();
+    let flag_seen = stop.clone();
     let signals = Arc::new(LiveSignals::default());
     let live_signals = signals.clone();
     let thread = std::thread::spawn(move || {
@@ -713,6 +714,10 @@ fn start(
         let res = capture(&ctx, &mut session, recorder, flag, &live_signals, final_engine);
         if let Err(e) = &res {
             append_log(&ctx.log, &format!("dictate daemon: capture failed: {e:#}"));
+            // Say so while the key is held, not after a minute of talking.
+            if flag_seen.get().is_none() {
+                crate::pipeline::alert(&ctx, "dictate: recording stopped", &format!("{e:#}"));
+            }
         }
         (session, res)
     });
@@ -926,6 +931,14 @@ fn capture(
     let _ = std::fs::remove_file(&level_path);
     let captured = captured?;
     let read = read.context("reading recorder audio")?;
+    if stop.get().is_none() {
+        let why = if read.samples == max_samples {
+            format!("the {} s limit is reached; release the key to transcribe it", ctx.max_secs())
+        } else {
+            format!("the recorder ended after {:.1} s; release the key to transcribe that", read.samples as f64 / RATE as f64)
+        };
+        crate::pipeline::alert(ctx, "dictate: recording stopped", &why);
+    }
     let stop_requested = stop.get().copied().filter(|requested| *requested <= read.ended_at);
     let capture_window = stop_requested.unwrap_or(read.ended_at) - recorder_started;
     let received_secs = read.samples as f64 / RATE as f64;

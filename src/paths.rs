@@ -6,9 +6,22 @@
 //! recorder must not exhaust the runtime fs).
 
 use anyhow::Result;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::config::Env;
+
+/// The program to run for our own subcommands. A process started before its
+/// binary was deleted (`cargo clean`) can still run that binary through /proc.
+pub fn self_exe() -> PathBuf {
+    match std::env::current_exe() {
+        Ok(exe) => runnable(&exe),
+        Err(_) => PathBuf::from("dictate"),
+    }
+}
+
+pub fn runnable(exe: &Path) -> PathBuf {
+    if exe.exists() { exe.to_path_buf() } else { PathBuf::from("/proc/self/exe") }
+}
 
 /// Process-wide `umask 077`, mirroring `umask 077` at the top of
 /// `bin/dictate` / `bin/dictate-overlay`: every file created afterwards

@@ -39,7 +39,7 @@ fn settle_secs(ctx: &Ctx) -> f64 {
 }
 
 fn dictate_exe() -> PathBuf {
-    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("dictate"))
+    crate::paths::self_exe()
 }
 
 /// Starts what `deliver_with` needs before the text exists, so it runs

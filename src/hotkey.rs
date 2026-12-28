@@ -463,20 +463,49 @@ fn send_key_chord(chord: String) {
 }
 
 /// Runs `exe <args>` like a hotkey daemon would, reaped off-thread so the
-/// event loop never waits on a slow stop.
+/// event loop never waits on a slow stop. A press that cannot run must not
+/// look like a recording, so that failure goes on screen.
 fn spawn(exe: &std::path::Path, args: &[&str]) {
     let cmd = args.join(" ");
-    match Command::new(exe).args(args).stdin(Stdio::null()).stdout(Stdio::null()).spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || child.wait());
+    let child = Command::new(crate::paths::runnable(exe)).args(args)
+        .stdin(Stdio::null()).stdout(Stdio::null()).spawn();
+    std::thread::spawn(move || {
+        let failure = match child.and_then(|mut c| c.wait()) {
+            Ok(status) => unreported(status).then(|| status.to_string()),
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(why) = failure {
+            eprintln!("dictate hotkey: {cmd}: {why}");
+            crate::pipeline::alert_from_env(&format!("dictate: could not run dictate {cmd}"), &format!("{why} — run: dictate doctor"));
         }
-        Err(e) => eprintln!("dictate hotkey: {cmd}: {e}"),
-    }
+    });
+}
+
+/// Whether a command died without a word: exit 1 is an error it has already
+/// shown or logged itself, anything else a crash or a binary that cannot load.
+fn unreported(status: std::process::ExitStatus) -> bool {
+    !matches!(status.code(), Some(0 | 1))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crashes_are_reported_and_plain_errors_are_not() {
+        let run = |script: &str| Command::new("sh").args(["-c", script]).status().unwrap();
+        assert!(!unreported(run("exit 0")));
+        assert!(!unreported(run("exit 1")));
+        assert!(unreported(run("exit 127")));
+        assert!(unreported(run("kill -SEGV $$")));
+    }
+
+    #[test]
+    fn a_deleted_binary_still_runs_itself() {
+        assert_eq!(crate::paths::runnable(std::path::Path::new("/gone/dictate")), std::path::Path::new("/proc/self/exe"));
+        let sh = std::path::Path::new("/bin/sh");
+        assert_eq!(crate::paths::runnable(sh), sh);
+    }
 
     #[test]
     fn default_bindings_parse() {

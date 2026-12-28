@@ -76,6 +76,17 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    /// From the environment and the config file.
+    pub fn from_env() -> Result<Self> {
+        let env = crate::config::Env::from_process();
+        let cfg = crate::config::load_from_env(&env)?;
+        let paths = Paths::resolve(&cfg.as_env(&env))?;
+        // A history dir that cannot be created degrades history to disabled
+        // (bash `HISTORY_READY=0`); dictation itself must still work.
+        let history_ready = paths.ensure_private_dirs()?;
+        Self::new(cfg, paths, history_ready)
+    }
+
     pub fn new(cfg: Config, paths: Paths, history_ready: bool) -> Result<Self> {
         // `ensure_private_dirs` reports whether history storage is usable;
         // a mkdir failure degrades to disabled (bash `HISTORY_READY=0`),
@@ -341,6 +352,42 @@ pub(crate) fn append_log(log: &Path, line: &str) {
 /// (see README port notes). Under `feh` the state.json is still published
 /// for protocol compatibility, but no GTK renderer is spawned.
 pub fn notify(ctx: &Ctx, title: &str, body: &str, timeout_ms: u64) {
+    show(ctx, title, body, timeout_ms);
+}
+
+/// A failure the user must see: on the overlay, or as a desktop notification
+/// when the overlay cannot start.
+pub fn alert(ctx: &Ctx, title: &str, body: &str) {
+    append_log(&ctx.log, &format!("{} {title}: {body}", crate::history::local_iso_now()));
+    if !show(ctx, title, body, 6000) {
+        desktop_notify(title, body);
+    }
+}
+
+/// `alert` for callers without a context, also when the config is unreadable.
+pub fn alert_from_env(title: &str, body: &str) {
+    let ctx = Ctx::from_env().or_else(|_| {
+        let cfg = Config::default();
+        let paths = Paths::resolve(&cfg.as_env(&crate::config::Env::from_process()))?;
+        Ctx::new(cfg, paths, false)
+    });
+    match ctx {
+        Ok(ctx) => alert(&ctx, title, body),
+        Err(_) => desktop_notify(title, body),
+    }
+}
+
+fn desktop_notify(title: &str, body: &str) {
+    let _ = std::process::Command::new("notify-send")
+        .args(["-u", "critical", "-a", "dictate", "--", title, body])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Publishes a notice to the overlay; false when it could not be shown.
+fn show(ctx: &Ctx, title: &str, body: &str, timeout_ms: u64) -> bool {
     let (phase, label, text) = map_notify(title, body);
     let msg = OverlayMessage {
         phase,
@@ -362,12 +409,12 @@ pub fn notify(ctx: &Ctx, title: &str, body: &str, timeout_ms: u64) {
     };
     let writer = JsonFileOverlay { state_path: ctx.overlay_path.clone() };
     if writer.show(&msg).is_err() {
-        return;
+        return false;
     }
     if ctx.cfg.get("DICTATE_OSD_BACKEND").unwrap_or("gtk") == "feh" {
-        return;
+        return true;
     }
-    spawn_renderer(ctx);
+    spawn_renderer(ctx)
 }
 
 pub(crate) fn renderer_binary() -> String {
@@ -392,7 +439,8 @@ pub(crate) fn renderer_binary() -> String {
     "dictate-overlay".into()
 }
 
-fn spawn_renderer(ctx: &Ctx) {
+/// False when the renderer could not be launched.
+fn spawn_renderer(ctx: &Ctx) -> bool {
     let logfile = std::fs::OpenOptions::new().create(true).append(true).open(&ctx.log).ok();
     let null = std::fs::OpenOptions::new().read(true).open("/dev/null").ok();
     let mut cmd = std::process::Command::new(renderer_binary());
@@ -402,22 +450,21 @@ fn spawn_renderer(ctx: &Ctx) {
     } else {
         cmd.stdin(std::process::Stdio::null());
     }
-    match logfile {
-        // A fd that cannot be cloned is not worth failing (or panicking)
-        // a notification over: fall back to a null output.
-        Some(f) => match f.try_clone() {
-            Ok(out) => {
-                let _ = cmd.stdout(out).stderr(f).spawn();
-            }
-            Err(_) => {
-                let _ = cmd
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn();
-            }
-        },
-        None => {
-            let _ = cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+    // An fd that cannot be cloned is not worth failing (or panicking) a
+    // notification over: fall back to a null output.
+    match logfile.and_then(|f| Some((f.try_clone().ok()?, f))) {
+        Some((out, err)) => cmd.stdout(out).stderr(err),
+        None => cmd.stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()),
+    };
+    match cmd.spawn() {
+        Ok(mut child) => {
+            // The daemon outlives its renderers: leave no zombies.
+            std::thread::spawn(move || child.wait());
+            true
+        }
+        Err(e) => {
+            append_log(&ctx.log, &format!("cannot run {}: {e}", renderer_binary()));
+            false
         }
     }
 }
@@ -471,7 +518,13 @@ pub fn reap_recorders() {
 // ------------------------------------------------------------------- start
 
 /// `dictate start [llm]`. Idempotent: second call while recording is a no-op.
+/// A key press runs this with nobody reading stderr, so failures go on screen.
 pub fn cmd_start(ctx: &Ctx, llm_mode: bool) -> Result<()> {
+    start_recording(ctx, llm_mode)
+        .inspect_err(|e| alert(ctx, "dictate: recording did not start", &format!("{e:#}")))
+}
+
+fn start_recording(ctx: &Ctx, llm_mode: bool) -> Result<()> {
     let _reload_lock = state::hold_reload_lock(&ctx.paths.rundir)?;
     let _ = std::fs::remove_file(cancelled_path(&ctx.paths));
     ctx.state.write_mode(if llm_mode { "llm" } else { "fast" })?;
@@ -501,7 +554,8 @@ pub fn cmd_start(ctx: &Ctx, llm_mode: bool) -> Result<()> {
     // to the overlay itself, so only the renderer needs starting here.
     match daemon::request(&ctx.paths, "start").as_deref() {
         Some("ok") => {
-            std::fs::write(&ctx.paths.startfile, crate::history::local_iso_now())?;
+            // Only a timestamp for the history: the recording is running.
+            let _ = std::fs::write(&ctx.paths.startfile, crate::history::local_iso_now());
             if ctx.cfg.get("DICTATE_OSD_BACKEND").unwrap_or("gtk") != "feh" {
                 spawn_renderer(ctx);
             }
@@ -515,23 +569,23 @@ pub fn cmd_start(ctx: &Ctx, llm_mode: bool) -> Result<()> {
         Claim::AlreadyRecording => return Ok(()),
         Claim::Claimed => {}
     }
-    if !Path::new(&ctx.model()).exists() && ctx.engine() != Engine::Parakeet {
-        notify(ctx, "dictate: model missing",
-            &format!("{} — run: dictate doctor", ctx.model()), 5000);
+    record_without_daemon(ctx).inspect_err(|_| {
         let _ = std::fs::remove_file(&ctx.paths.pidfile);
         let _ = std::fs::remove_file(target::locked_target_path(&ctx.paths.rundir));
-        anyhow::bail!("dictate: model missing: {}", ctx.model());
+    })
+}
+
+/// Records in this process's own recorder, after claiming the pidfile.
+fn record_without_daemon(ctx: &Ctx) -> Result<()> {
+    if !Path::new(&ctx.model()).exists() && ctx.engine() != Engine::Parakeet {
+        anyhow::bail!("model missing: {} — run: dictate doctor", ctx.model());
     }
     stop_preview(&ctx.paths);
     // Reap BEFORE unlinking: an orphan holding $RAW keeps writing to the
     // unlinked inode invisibly. Recorder must stop before reclaim.
     reap_recorders();
     if recover_abandoned(ctx).is_err() {
-        notify(ctx, "dictate: cannot preserve previous capture",
-            &format!("see {}; recording not started", ctx.log.display()), 5000);
-        let _ = std::fs::remove_file(&ctx.paths.pidfile);
-        let _ = std::fs::remove_file(target::locked_target_path(&ctx.paths.rundir));
-        anyhow::bail!("dictate: cannot preserve previous capture");
+        anyhow::bail!("cannot preserve the previous recording; see {}", ctx.log.display());
     }
     let _ = std::fs::remove_file(&ctx.paths.raw);
     std::fs::write(&ctx.paths.startfile, crate::history::local_iso_now())?;
@@ -553,11 +607,7 @@ pub fn cmd_start(ctx: &Ctx, llm_mode: bool) -> Result<()> {
     // Catch instant failures (mic unplugged, bad source name).
     std::thread::sleep(std::time::Duration::from_millis(300));
     if state::read_live_pid(&ctx.paths.pidfile).is_none() {
-        let tail = tail_file(&ctx.log, 2);
-        let _ = std::fs::remove_file(&ctx.paths.pidfile);
-        let _ = std::fs::remove_file(target::locked_target_path(&ctx.paths.rundir));
-        notify(ctx, "dictate: recorder failed to start", &tail, 5000);
-        anyhow::bail!("dictate: recorder failed to start");
+        anyhow::bail!("the recorder stopped at once: {}", tail_file(&ctx.log, 2));
     }
     Ok(())
 }
@@ -659,7 +709,7 @@ pub fn log_release_summary(ctx: &Ctx) {
 /// Spawn the preview scheduler detached (phase 1: re-exec this binary's
 /// `preview-worker` hidden subcommand so all logic stays in Rust).
 fn spawn_preview(ctx: &Ctx) {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("dictate"));
+    let exe = crate::paths::self_exe();
     let child = std::process::Command::new(exe)
         .arg("preview-worker")
         .stdin(std::process::Stdio::null())
@@ -1003,7 +1053,7 @@ fn spawn_shadow(ctx: &Ctx, entry: &Path) {
     if ctx.c("DICTATE_SHADOW", "0") != "1" || ctx.c("DICTATE_FINAL", "whisper") == "elevenlabs" {
         return;
     }
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("dictate"));
+    let exe = crate::paths::self_exe();
     let _ = std::process::Command::new(exe)
         .arg("shadow")
         .arg(entry)

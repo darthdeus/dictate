@@ -5,7 +5,7 @@
 //! traits). `preview-worker` is a hidden subprocess for live previews.
 
 use clap::{Parser, Subcommand};
-use dictate_lib::{config, paths::Paths, pipeline, timings};
+use dictate_lib::{pipeline, timings};
 
 #[derive(Parser, Debug)]
 #[command(name = "dictate", about = "Hold-to-talk speech-to-text")]
@@ -166,13 +166,13 @@ enum Command {
 }
 
 fn ctx() -> anyhow::Result<pipeline::Ctx> {
-    let env = config::Env::from_process();
-    let cfg = config::load_from_env(&env)?;
-    let paths = Paths::resolve(&cfg.as_env(&env))?;
-    // A history dir that cannot be created degrades history to disabled
-    // (bash `HISTORY_READY=0`); dictation itself must still work.
-    let history_ready = paths.ensure_private_dirs()?;
-    pipeline::Ctx::new(cfg, paths, history_ready)
+    pipeline::Ctx::from_env()
+}
+
+/// `ctx` for the push-to-talk commands: nobody reads their stderr, so a
+/// broken config must show on screen.
+fn talk_ctx() -> anyhow::Result<pipeline::Ctx> {
+    ctx().inspect_err(|e| pipeline::alert_from_env("dictate: cannot load the configuration", &format!("{e:#}")))
 }
 
 fn main() -> anyhow::Result<()> {
@@ -212,11 +212,11 @@ fn main() -> anyhow::Result<()> {
             return pipeline::cmd_paste_bench(&ctx()?, &text, runs, work_ms, gap_ms);
         }
         Command::Start { mode } => {
-            let c = ctx()?;
+            let c = talk_ctx()?;
             pipeline::cmd_start(&c, mode.as_deref() == Some("llm"))?;
         }
         Command::Stop { sentence } => {
-            let c = ctx()?;
+            let c = talk_ctx()?;
             if sentence {
                 c.join.set(dictate_lib::target::Join::Sentence);
             }
