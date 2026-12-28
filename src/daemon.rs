@@ -407,31 +407,39 @@ pub fn run(load_ctx: &dyn Fn() -> Result<Ctx>) -> Result<()> {
         t.elapsed().as_secs_f64()
     );
 
-    let final_engine = if ctx.uses_final_model() {
+    // In the background: it takes several times as long as the preview model
+    // and dictation can start without it.
+    let final_slot: Arc<OnceLock<Option<Arc<FinalEngine>>>> = Arc::new(OnceLock::new());
+    if ctx.uses_final_model() {
         let path = PathBuf::from(ctx.final_model());
-        let tf = Instant::now();
+        let (lang, style) = (ctx.c("DICTATE_LANG", "auto"), ctx.final_style());
         let final_threads = configured_threads(&ctx, "DICTATE_FINAL_THREADS");
-        match FinalEngine::load(&path, &ctx.c("DICTATE_LANG", "auto"), &ctx.final_style(), final_threads) {
-            Ok(eng) => {
-                eprintln!(
-                    "dictate daemon: final {} ({}) on {} ready in {:.1}s",
-                    eng.arch(),
-                    path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
-                    eng.backend(),
-                    tf.elapsed().as_secs_f64()
-                );
-                Some(Arc::new(eng))
-            }
-            Err(e) => {
-                let msg = format!("dictate daemon: could not load final model {}: {e:#}", path.display());
-                eprintln!("{msg}");
-                append_log(&ctx.log, &msg);
-                None
-            }
-        }
+        let (slot, log) = (final_slot.clone(), ctx.log.clone());
+        std::thread::spawn(move || {
+            let tf = Instant::now();
+            let engine = match FinalEngine::load(&path, &lang, &style, final_threads) {
+                Ok(eng) => {
+                    eprintln!(
+                        "dictate daemon: final {} ({}) on {} ready in {:.1}s",
+                        eng.arch(),
+                        path.file_name().and_then(|n| n.to_str()).unwrap_or("?"),
+                        eng.backend(),
+                        tf.elapsed().as_secs_f64()
+                    );
+                    Some(Arc::new(eng))
+                }
+                Err(e) => {
+                    let msg = format!("dictate daemon: could not load final model {}: {e:#}", path.display());
+                    eprintln!("{msg}");
+                    append_log(&log, &msg);
+                    None
+                }
+            };
+            let _ = slot.set(engine);
+        });
     } else {
-        None
-    };
+        let _ = final_slot.set(None);
+    }
 
     let sock = socket_path(&ctx.paths);
     let _ = std::fs::remove_file(&sock);
@@ -445,6 +453,7 @@ pub fn run(load_ctx: &dyn Fn() -> Result<Ctx>) -> Result<()> {
             continue;
         }
         let trimmed = line.trim();
+        let final_engine = final_slot.get().cloned().flatten();
         if let Some(payload) = trimmed.strip_prefix("transcribe ") {
             match serde_json::from_str::<TranscribeReq>(payload) {
                 Ok(req) => match &final_engine {
@@ -555,6 +564,7 @@ pub fn run(load_ctx: &dyn Fn() -> Result<Ctx>) -> Result<()> {
             "status" => if recording.is_some() { "recording" } else { "idle" }.to_string(),
             "final-status" => match &final_engine {
                 Some(eng) => format!("ok {} ({} on {})", eng.model_path().display(), eng.arch(), eng.backend()),
+                None if final_slot.get().is_none() => "loading".to_string(),
                 None => "none".to_string(),
             },
             other => format!("error unknown request {other:?}"),
