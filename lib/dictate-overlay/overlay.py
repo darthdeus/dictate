@@ -163,16 +163,49 @@ def popup(win):
     win.set_decorated(False)
 
 
+MARGIN = 24
+
+
+def rect(x, y, width, height):
+    r = Gdk.Rectangle()
+    r.x, r.y, r.width, r.height = x, y, width, height
+    return r
+
+
+def monitors(display):
+    """Current monitor geometries, the primary one first. GDK keeps them up
+    to date from RandR events."""
+    found = [display.get_monitor(i) for i in range(display.get_n_monitors())]
+    found.sort(key=lambda monitor: not monitor.is_primary())
+    return [monitor.get_geometry() for monitor in found]
+
+
+def pick_monitor(rects, window, pointer):
+    """The monitor showing most of `window`, else the one under `pointer`,
+    else the first (primary). A window outside every monitor (hidden by the
+    window manager, or left behind by a layout change) does not count."""
+    def overlap(r):
+        return (max(0, min(r.x+r.width, window.x+window.width)-max(r.x, window.x)) *
+                max(0, min(r.y+r.height, window.y+window.height)-max(r.y, window.y)))
+    if window is not None:
+        best = max(rects, key=overlap)
+        if overlap(best) > 0:
+            return best
+    x, y = pointer
+    return next((r for r in rects if r.x <= x < r.x+r.width and r.y <= y < r.y+r.height), rects[0])
+
+
 def monitor_rect(win):
-    """Geometry of the monitor with the active window (else the pointer)."""
+    """Geometry of the monitor with the active window (see pick_monitor)."""
     display = win.get_display()
     active = win.get_screen().get_active_window()
+    window = None
     if active:
-        monitor = display.get_monitor_at_window(active)
-    else:
-        _, x, y = display.get_default_seat().get_pointer().get_position()
-        monitor = display.get_monitor_at_point(x, y)
-    return monitor.get_geometry()
+        _, _, width, height = active.get_geometry()
+        _, x, y = active.get_origin()
+        window = rect(x, y, width, height)
+    _, x, y = display.get_default_seat().get_pointer().get_position()
+    return pick_monitor(monitors(display), window, (x, y))
 
 
 class Overlay(Gtk.Window):
@@ -203,7 +236,7 @@ class Overlay(Gtk.Window):
         self.area.connect("draw", self.draw)
         self.add(self.area)
         self.connect("realize", self.realized)
-        self.connect("size-allocate", self.allocated)
+        self.get_screen().connect("monitors-changed", self.monitors_changed)
         self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK)
         self.connect("button-press-event", self.dismiss)
         self.idle_exit_secs = _parse_idle_exit()
@@ -211,8 +244,7 @@ class Overlay(Gtk.Window):
         self.timer_id = None
         self.timer_ms = None
         self._in_timer = False
-        self._applied_size = None
-        self._applied_pos = None
+        self._applied = None
         self._applied_shape = None
         self._clickable = False
         self._monitor = None
@@ -333,13 +365,6 @@ class Overlay(Gtk.Window):
         self._sync_timer()
         return True
 
-    def allocated(self, _, allocation):
-        if allocation.height != self.h or allocation.width != self.w:
-            self.w = allocation.width
-            self.h = allocation.height
-            if self.get_realized():
-                self.reshape()
-
     def reshape(self):
         # Rebuild the silhouette only when dimensions actually change; each
         # X11 ShapeCombine stalls uncomposited NVIDIA Vulkan present by ~83 ms.
@@ -351,31 +376,45 @@ class Overlay(Gtk.Window):
         self._applied_shape = size
         self.get_window().shape_combine_region(silhouette(self.w, self.h), 0, 0)
 
-    def _apply_size(self, w, h):
-        size = (int(w), int(h))
-        if size != self._applied_size:
-            self._applied_size = size
-            self.resize(size[0], size[1])
+    def monitors_changed(self, _):
+        self.relocate()
+        # The window manager moves the focused window only after this event.
+        GLib.timeout_add(500, self.relocate)
 
-    def _apply_pos(self, x, y):
-        pos = (int(x), int(y))
-        if pos != self._applied_pos:
-            self._applied_pos = pos
-            self.move(pos[0], pos[1])
+    def relocate(self):
+        if self.get_visible():
+            self.position()
+            self.fit_text(reset=True)
+        return False
+
+    def _apply_geometry(self):
+        geometry = (int(self.x), int(self.y), int(self.w), int(self.target_h))
+        if geometry == self._applied:
+            return
+        self._applied = geometry
+        x, y, w, h = geometry
+        self.resize(w, h)
+        window = self.get_window()
+        if window is None:
+            self.move(x, y)
+        else:
+            # Not Gtk.Window.move: it does not record moves of a mapped window,
+            # so after panel -> card -> hide it takes the panel's place for
+            # unchanged and only widens the window where the card was, across
+            # the monitor's edge. One request also never shows the old size at
+            # the new place.
+            window.move_resize(x, y, w, h)
 
     def position(self):
         rect = monitor_rect(self)
         self.monitor_rect = rect
-        self.w = COMPACT_W if compact(self.state) else self.full_w
-        self.clickable(compact(self.state))
-        if compact(self.state):
-            self.x = rect.x + rect.width - self.w - 24
-            self.base_y = rect.y + 24
-        else:
-            self.x = rect.x + (rect.width-self.w)//2
-            # Top center, growing down: the middle of the screen is where you work.
-            self.base_y = rect.y + 24
-        self.y = min(self.base_y, rect.y+rect.height-24-self.target_h)
+        small = compact(self.state)
+        self.w = min(COMPACT_W if small else self.full_w, rect.width-2*MARGIN)
+        self.clickable(small)
+        # Cards top right; the panel top center, growing down: the middle of
+        # the screen is where you work.
+        self.x = rect.x + (rect.width-self.w-MARGIN if small else (rect.width-self.w)//2)
+        self.base_y = rect.y + MARGIN
 
     def measure(self, text, size):
         layout = self.area.create_pango_layout(text)
@@ -452,11 +491,10 @@ class Overlay(Gtk.Window):
             self.target_h = desired
             self.h = desired
             self.y = self.base_y
-            self._apply_size(self.w, self.target_h)
-            self._apply_pos(self.x, self.y)
+            self._apply_geometry()
             self.reshape()
             return
-        limit = max(252, int(self.monitor_rect.height*0.75))
+        limit = min(max(252, int(self.monitor_rect.height*0.75)), self.monitor_rect.height-2*MARGIN)
         floor_h = min(limit, self.base_h)
         desired = min(limit, max(floor_h, text_height+139))
         # Start with generous vertical room and grow in coarse steps so wrapping
@@ -466,9 +504,8 @@ class Overlay(Gtk.Window):
         elif desired > self.target_h:
             self.target_h = min(limit, max(desired, self.target_h + 220))
         self.h = self.target_h
-        self.y = min(self.base_y, self.monitor_rect.y+self.monitor_rect.height-24-self.target_h)
-        self._apply_size(self.w, self.target_h)
-        self._apply_pos(self.x, self.y)
+        self.y = min(self.base_y, self.monitor_rect.y+self.monitor_rect.height-MARGIN-self.target_h)
+        self._apply_geometry()
         self.reshape()
 
     def tick(self):
@@ -493,20 +530,22 @@ class Overlay(Gtk.Window):
                     if state["phase"] == "recording" and not was_recording:
                         self.born = now
                         self.levels = [0.0] * 36
-                    reset = not self.get_visible() or (state["phase"] == "recording" and not was_recording)
-                    mode_changed = self.get_visible() and compact(state) != compact(previous)
+                    # A new dictation may start on another monitor while the
+                    # previous one is still showing.
+                    restarted = state["phase"] == "recording" and not was_recording
+                    mode_changed = compact(state) != compact(previous)
                     if not self.get_visible():
                         self.born = now
                         self.position()
                         self.fit_text(reset=True)
                         self.show_all()
-                    elif mode_changed:
+                    elif mode_changed or restarted:
                         # Reposition/resize in place instead of unmap+map to avoid extra X11 stalls.
                         self.born = now
                         self.position()
                         self.fit_text(reset=True)
                     else:
-                        self.fit_text(reset=reset)
+                        self.fit_text()
         except (OSError, ValueError, KeyError):
             pass
         if self.get_visible():

@@ -6,8 +6,10 @@ guidance, and platform boundaries.
 `dictate` uses a small GTK 3 / Cairo popup on X11. Try `dictate demo` for a
 visual-only walkthrough: it does not record, transcribe, copy, or paste.
 
-The panel appears in the center of the focused window's monitor (pointer's
-monitor as fallback). It has a real rounded X Shape silhouette, a short eased
+The panel appears at the top center of the focused window's monitor (the one
+showing most of it; else the pointer's monitor, else the primary). The monitor
+is chosen when a dictation starts and when its result card appears, and again
+if the monitor layout changes meanwhile. It has a real rounded X Shape silhouette, a short eased
 entrance/exit, a gentle text-color transition, live recording time, and a
 30 Hz audio history meter. The meter reads the last 50 ms of the existing
 48 kHz multichannel s16 capture on the configured channel; a stalled or silent
