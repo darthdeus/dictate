@@ -131,6 +131,49 @@ def elevenlabs(wav):
     return r.json()["text"]
 
 
+def scribe_v3(vocab):
+    def fn(wav):
+        data = [("model_id", "scribe_v3"), ("language_code", LANG), ("tag_audio_events", "false")]
+        if vocab:
+            data += [("keyterms", t) for t in TERMS[:1000]]
+        r = requests.post("https://api.elevenlabs.io/v1/speech-to-text", timeout=60,
+                          headers={"xi-api-key": KEYS["ELEVENLABS_API_KEY"]},
+                          files={"file": ("audio.wav", Path(wav).read_bytes(), "audio/wav")}, data=data)
+        if not r.ok:
+            raise RuntimeError(f"{r.status_code}: {r.text[:200]}")
+        return r.json()["text"]
+    return fn
+
+
+def gpt_transcribe(vocab):
+    def fn(wav):
+        data = [("model", "gpt-transcribe"), ("languages[]", LANG), ("response_format", "json")]
+        if vocab:
+            data += [("prompt", PROMPT)] + [("keywords[]", t) for t in TERMS]
+        r = requests.post("https://api.openai.com/v1/audio/transcriptions", timeout=60,
+                          headers={"Authorization": f"Bearer {KEYS['OPENAI_API_KEY']}"},
+                          files={"file": ("audio.wav", Path(wav).read_bytes(), "audio/wav")}, data=data)
+        if not r.ok:
+            raise RuntimeError(f"{r.status_code}: {r.text[:200]}")
+        return r.json()["text"]
+    return fn
+
+
+def final_live(wav):
+    """The recognizer dictate pastes from: dictate-daemon's warm final model."""
+    import socket
+    sock = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "dictate-daemon.sock"
+    req = {"wav": str(wav), "language": LANG, "style": CFG.get("DICTATE_FINAL_STYLE", "")}
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(60)
+        s.connect(str(sock))
+        s.sendall(f"transcribe {json.dumps(req)}\n".encode())
+        reply = json.loads(s.makefile().readline())
+    if reply.get("ok") is None:
+        raise RuntimeError(reply.get("err"))
+    return reply["ok"]
+
+
 async def _deepgram_stream(wav):
     import websockets
     with wave.open(str(wav)) as w:
@@ -336,6 +379,7 @@ for _slug in ("cerebras", "modelrun", "akashml", "reka", "coreweave", "parasail"
     POST_ENDPOINTS[f"orq-{_slug}"] = ("qwen/qwen3.8-27b", OR_URL, "OPENROUTER_API_KEY", {
         "provider": {"only": [_slug], "allow_fallbacks": False}, "reasoning": {"enabled": False}})
 POST_ENDPOINTS["orq-modelrun-fewshot"] = POST_ENDPOINTS["orq-modelrun"]
+POST_ENDPOINTS["orq-modelrun-fewshot-nb"] = POST_ENDPOINTS["orq-modelrun"]
 POST_MODELS.update({k: v[0] for k, v in POST_ENDPOINTS.items()})
 POST_EFFORT = {"gpt-oss-20b": "low", "gpt-oss-120b": "low", "gpt-oss-safeguard-20b": "low",
                "gpt-oss-120b-med": "medium", "gpt-oss-20b-med": "medium"}
@@ -526,6 +570,11 @@ PROVIDERS = {
     "deepgram-stream": (deepgram_stream, "DEEPGRAM_API_KEY", "Deepgram nova-3 streaming (what whisrs uses)"),
     "groq": (groq, "GROQ_API_KEY", "Groq whisper-large-v3-turbo + prompt"),
     "openai": (openai_4o, "OPENAI_API_KEY", "OpenAI gpt-4o-transcribe + prompt"),
+    "final-live": (final_live, None, "dictate-daemon's resident final model (DICTATE_FINAL_MODEL)"),
+    "scribe-v3": (scribe_v3(False), "ELEVENLABS_API_KEY", "ElevenLabs Scribe v3, no vocabulary"),
+    "scribe-v3-vocab": (scribe_v3(True), "ELEVENLABS_API_KEY", "ElevenLabs Scribe v3 + glossary keyterms"),
+    "gpt-transcribe": (gpt_transcribe(False), "OPENAI_API_KEY", "OpenAI gpt-transcribe, no vocabulary"),
+    "gpt-transcribe-vocab": (gpt_transcribe(True), "OPENAI_API_KEY", "OpenAI gpt-transcribe + prompt + glossary keywords"),
     "elevenlabs": (elevenlabs, "ELEVENLABS_API_KEY", "ElevenLabs Scribe ($ELEVENLABS_STT_MODEL, default scribe_v2)"),
 }
 
