@@ -332,7 +332,7 @@ NEMOTRON_BOOST_CACHE = {}
 
 
 def nemotron_boost(wav):
-    """The live preview as it runs: Nemotron plus the glossary phrase boost
+    """The preview model plus the glossary phrase boost, which the daemon no longer uses
     (DICTATE_PREVIEW_TERMS at DICTATE_PREVIEW_BOOST, phrase-boost build)."""
     key = (wav, PREVIEW_TERMS, PREVIEW_BOOST)
     if key not in NEMOTRON_BOOST_CACHE:

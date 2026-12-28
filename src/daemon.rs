@@ -338,11 +338,6 @@ fn stream_options(right: i32) -> StreamOptions {
     }
 }
 
-/// Stream setup for a dictation.
-fn boosted_stream(ctx: &Ctx) -> (RunOptions, StreamOptions) {
-    (RunOptions::default(), stream_options(right_context(ctx)))
-}
-
 struct Recording {
     recorder: u32,
     _reload_lock: std::fs::File,
@@ -966,7 +961,7 @@ fn process_capture(
     overlay.show_as(&listening_label("Listening", target_label.as_deref()), "", "");
 
     let live_stream = ctx.c("DICTATE_STREAM", "1") == "1";
-    let (run, opts) = boosted_stream(ctx);
+    let (run, opts) = (RunOptions::default(), stream_options(right_context(ctx)));
     let mut stream = if live_stream { Some(session.stream(&run, &opts)?) } else { None };
     let mut audio: Vec<i16> = Vec::with_capacity(RATE as usize * 60);
     let mut early = EarlyWorker::with_engine(ctx, final_engine.clone());
