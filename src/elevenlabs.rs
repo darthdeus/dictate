@@ -1,7 +1,8 @@
 //! ElevenLabs Scribe as the final-pass recognizer (`DICTATE_FINAL=elevenlabs`).
-//! Best accuracy in the 2026-10-21 bench (4.5% WER vs whisper's 9.6% on the
-//! 12 reference clips, every glossary term right), at ~1 s per request
-//! instead of whisper's ~0.1 s. The glossary goes as keyterms. The key is
+//! Best accuracy in the 2026-12-28 bench (46 read-aloud clips: 3.2% WER vs
+//! 5.5% for Cohere Transcribe 2.0 + LLM correction), at ~0.8 s per request.
+//! The gain comes from the keyterms: without them it is no better than the
+//! local model. A warm connection does not make it faster. The key is
 //! `ELEVENLABS_API_KEY` from the environment or the private keys file.
 
 use anyhow::{Context, Result};
@@ -10,9 +11,14 @@ use std::time::Duration;
 use crate::config::Config;
 
 pub const URL: &str = "https://api.elevenlabs.io/v1/speech-to-text";
-pub const DEFAULT_MODEL: &str = "scribe_v2";
-/// The API's keyterm limit.
-const MAX_TERMS: usize = 100;
+pub const DEFAULT_MODEL: &str = "scribe_v3";
+/// Characters per keyterm the API accepts.
+const MAX_TERM_CHARS: usize = 50;
+
+/// The API's limit on keyterms per request.
+fn max_terms(model: &str) -> usize {
+    if model.starts_with("scribe_v3") { 1000 } else { 100 }
+}
 
 pub struct Scribe {
     key: String,
@@ -24,14 +30,17 @@ pub struct Scribe {
 }
 
 impl Scribe {
-    pub fn from_config(cfg: &Config, terms: &str) -> Result<Self> {
+    /// `terms` is the comma-separated glossary; `screen` adds names from the
+    /// focused pane after it, so the glossary wins when the limit is reached.
+    pub fn from_config(cfg: &Config, terms: &str, screen: &[String]) -> Result<Self> {
         let key = crate::correct::key("ELEVENLABS_API_KEY")?;
         let lang = cfg.get_or("DICTATE_LANG", "en");
+        let model = cfg.get_or("DICTATE_ELEVENLABS_MODEL", DEFAULT_MODEL);
         Ok(Self {
             key,
-            model: cfg.get_or("DICTATE_ELEVENLABS_MODEL", DEFAULT_MODEL),
             lang: if lang == "auto" { String::new() } else { lang },
-            terms: terms.split(',').map(str::trim).filter(|t| !t.is_empty()).take(MAX_TERMS).map(String::from).collect(),
+            terms: keyterms(terms, screen, max_terms(&model)),
+            model,
             timeout: Duration::from_secs_f64(cfg.get_or("DICTATE_ELEVENLABS_TIMEOUT", "10").parse().unwrap_or(10.0)),
             meter: None,
         })
@@ -85,5 +94,28 @@ impl Scribe {
                 ureq::Error::Transport(t) => anyhow::anyhow!("{}", t.kind()),
             })?
             .into_json()?)
+    }
+}
+
+fn keyterms(terms: &str, screen: &[String], max: usize) -> Vec<String> {
+    crate::target::merge_terms(terms, screen)
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && t.chars().count() <= MAX_TERM_CHARS)
+        .take(max)
+        .map(String::from)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyterms_put_the_glossary_first_and_respect_the_limits() {
+        let screen = vec!["wgpu".to_string(), "luna".into(), "x".repeat(51), "gi_probe".into()];
+        assert_eq!(keyterms("Luna, Locika,", &screen, 100), ["Luna", "Locika", "wgpu", "gi_probe"]);
+        assert_eq!(keyterms("Luna, Locika", &screen, 3), ["Luna", "Locika", "wgpu"]);
+        assert_eq!((max_terms("scribe_v3"), max_terms("scribe_v2")), (1000, 100));
     }
 }

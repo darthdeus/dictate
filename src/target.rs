@@ -504,6 +504,113 @@ pub fn merge_terms(base: &str, extra: &[String]) -> String {
     }
 }
 
+/// Most names taken from a pane, and their total length.
+const SCREEN_TERMS_MAX: usize = 100;
+const SCREEN_TERMS_MAX_BYTES: usize = 1000;
+
+/// Names visible in tmux `pane`, most frequent first, after the directory and
+/// git branch of `dir`: what is being discussed is usually on screen.
+pub fn screen_terms(pane: &str, dir: Option<&Path>) -> Vec<String> {
+    let text = Command::new("tmux")
+        .args(["capture-pane", "-p", "-t", pane])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    let mut names: Vec<String> = dir.map(place_names).unwrap_or_default();
+    names.extend(names_in(&text));
+    let mut seen = HashSet::new();
+    let mut bytes = 0;
+    names.retain(|n| seen.insert(n.to_lowercase()));
+    names.into_iter()
+        .take(SCREEN_TERMS_MAX)
+        .take_while(|n| {
+            bytes += n.len() + 2;
+            bytes <= SCREEN_TERMS_MAX_BYTES
+        })
+        .collect()
+}
+
+/// The repository directory's name and its branch, when they look like names.
+fn place_names(dir: &Path) -> Vec<String> {
+    let Some(root) = dir.ancestors().take(REPO_TERMS_MAX_DEPTH).find(|d| d.join(".git").exists()) else {
+        return Vec::new();
+    };
+    let git = root.join(".git");
+    // In a worktree `.git` is a file naming the real directory.
+    let git_dir = match std::fs::read_to_string(&git) {
+        Ok(link) => root.join(link.trim().trim_start_matches("gitdir:").trim()),
+        Err(_) => git,
+    };
+    let head = std::fs::read_to_string(git_dir.join("HEAD")).unwrap_or_default();
+    let branch = head.trim().strip_prefix("ref: refs/heads/").and_then(|b| b.rsplit('/').next());
+    root.file_name()
+        .and_then(|n| n.to_str())
+        .into_iter()
+        .chain(branch.filter(|b| !matches!(*b, "main" | "master")))
+        .filter(|n| speakable(n))
+        .map(String::from)
+        .collect()
+}
+
+/// Identifiers and mid-sentence capitalised words in `text`, by frequency.
+fn names_in(text: &str) -> Vec<String> {
+    let mut found: HashMap<&str, (usize, usize)> = HashMap::new();
+    let is_joint = |c: char| matches!(c, '_' | '-' | '.');
+    for line in text.lines() {
+        let mut from = 0;
+        for word in line.split(|c: char| !(c.is_alphanumeric() || is_joint(c))) {
+            let at = from;
+            from = at + word.len() + line[at + word.len()..].chars().next().map_or(0, char::len_utf8);
+            let name = word.trim_matches(is_joint);
+            if !speakable(name) {
+                continue;
+            }
+            // A capital right after a sentence end or a bullet is just a capital.
+            let mid_sentence = line[..at]
+                .trim_end()
+                .ends_with(|c: char| c.is_alphanumeric() || matches!(c, ',' | ';' | ')' | '`'));
+            if is_identifier(name) || (mid_sentence && name.starts_with(char::is_uppercase)) {
+                let next = found.len();
+                found.entry(name).or_insert((0, next)).0 += 1;
+            }
+        }
+    }
+    let mut names: Vec<_> = found.into_iter().collect();
+    names.sort_by_key(|(_, (count, first))| (std::cmp::Reverse(*count), *first));
+    names.into_iter().map(|(n, _)| n.to_string()).collect()
+}
+
+fn is_identifier(name: &str) -> bool {
+    let camel = name.chars().zip(name.chars().skip(1)).any(|(a, b)| a.is_lowercase() && b.is_uppercase());
+    let acronym = name.len() <= 8 && name.chars().all(|c| c.is_uppercase());
+    camel || acronym || name.contains(['_', '-', '.'])
+}
+
+/// Something one could say, and never a hash, id, key or other secret: these
+/// names may be sent to the configured cloud recognizer and corrector.
+fn speakable(name: &str) -> bool {
+    let digits = name.chars().filter(char::is_ascii_digit).count();
+    let switches = name
+        .chars()
+        .zip(name.chars().skip(1))
+        .filter(|(a, b)| a.is_ascii_digit() != b.is_ascii_digit())
+        .count();
+    let hex = name.len() >= 6 && name.chars().all(|c| c.is_ascii_hexdigit());
+    // Random letters: many case changes inside one run of letters.
+    let scrambled = name.split(['_', '-', '.']).any(|part| {
+        let flips = part.chars().zip(part.chars().skip(1)).filter(|(a, b)| a.is_uppercase() != b.is_uppercase()).count();
+        flips > 6
+    });
+    (3..=30).contains(&name.chars().count())
+        && name.starts_with(char::is_alphabetic)
+        && digits <= 3
+        && switches <= 2
+        && !hex
+        && !scrambled
+}
+
 /// A concrete CLI instance, not just a reused pane name.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DraftTarget {
@@ -664,6 +771,46 @@ mod tests {
         assert_eq!(Ending::Sentence.apply("does it work?"), "does it work? ");
         assert_eq!(Ending::Space.apply("hi"), "hi ");
         assert_eq!(Ending::Paragraph.apply("hi"), "hi");
+    }
+
+    #[test]
+    fn names_in_finds_identifiers_and_mid_sentence_names() {
+        let text = "\u{25cf} The lander merged gi_probe into Navcore, then gi_probe failed.\n\
+                    Update src/light_grid.rs on rock-gi. Bash(cargo test) uses WGPU\n";
+        let names = names_in(text);
+        assert_eq!(names[0], "gi_probe");
+        for want in ["Navcore", "light_grid.rs", "rock-gi", "WGPU"] {
+            assert!(names.iter().any(|n| n == want), "{want} missing from {names:?}");
+        }
+        for plain in ["The", "Update", "lander", "failed", "failed."] {
+            assert!(!names.iter().any(|n| n == plain), "{plain} in {names:?}");
+        }
+    }
+
+    #[test]
+    fn names_in_skips_anything_that_could_be_a_secret() {
+        let text = "key sk-proj-a8Fj29dKx03Lm and ghp_16C7e42F292c6912E7 token AKIAIOSFODNN7EXAMPLEKEYAB1234\n\
+                    commit 3b7f92b deadbeef id 01a2bdd9-c6e2-7300 and aGVsbG8gd29ybGQgZm9v x-QwErTyUiOp\n";
+        assert_eq!(names_in(text), Vec::<String>::new());
+    }
+
+    #[test]
+    fn place_names_reads_repo_and_branch_also_in_a_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("rock");
+        std::fs::create_dir_all(repo.join(".git/worktrees/rock-gi")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/master\n").unwrap();
+        assert_eq!(place_names(&repo.join("src")), ["rock"]);
+        let wt = tmp.path().join("rock-gi");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", repo.join(".git/worktrees/rock-gi").display())).unwrap();
+        std::fs::write(repo.join(".git/worktrees/rock-gi/HEAD"), "ref: refs/heads/gi/haze-probes\n").unwrap();
+        assert_eq!(place_names(&wt), ["rock-gi", "haze-probes"]);
+        // Not simply `tmp`: a parent of the temporary directory may be a repository.
+        let deep = tmp.path().join("a/b/c/d/e/f/g/h");
+        std::fs::create_dir_all(&deep).unwrap();
+        assert!(place_names(&deep).is_empty());
     }
 
     #[test]

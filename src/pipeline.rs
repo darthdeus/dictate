@@ -67,6 +67,9 @@ pub struct Ctx {
     /// Working directory from the locked target pane (if captured on press), so
     /// `.dictate-terms` still loads from the original repo even if focus moves.
     locked_pane_path: std::cell::RefCell<Option<PathBuf>>,
+    /// The locked target's tmux pane, whose visible text `screen_terms` reads.
+    locked_pane: std::cell::RefCell<Option<String>>,
+    screen_terms: std::cell::OnceCell<Vec<String>>,
     /// Recent dictations to the current target for disambiguating names/terms
     /// in the corrector (`DICTATE_CORRECT_CONTEXT=1`).
     recent_context: std::cell::RefCell<Vec<String>>,
@@ -102,6 +105,8 @@ impl Ctx {
             join: std::cell::Cell::new(Join::Paragraph),
             repo_terms: std::cell::OnceCell::new(),
             locked_pane_path: std::cell::RefCell::new(None),
+            locked_pane: std::cell::RefCell::new(None),
+            screen_terms: std::cell::OnceCell::new(),
             recent_context: std::cell::RefCell::new(Vec::new()),
         })
     }
@@ -185,6 +190,30 @@ impl Ctx {
         });
         target::merge_terms(&base, extra)
     }
+    /// Names visible in the target tmux pane (`DICTATE_SCREEN_TERMS=1`), for
+    /// the cloud recognizer and the corrector. Kept out of `terms`: restyle
+    /// would capitalise ordinary words that happen to be names on screen.
+    pub(crate) fn screen_terms(&self) -> &[String] {
+        self.screen_terms.get_or_init(|| {
+            if cfg!(test) || self.c("DICTATE_SCREEN_TERMS", "0") != "1" {
+                return Vec::new();
+            }
+            let locked = self.locked_pane.borrow().clone().map(|p| (p, self.locked_pane_path.borrow().clone()));
+            let Some((pane, dir)) = locked.or_else(|| {
+                let pid = X::connect().ok()?.active_window_pid()?;
+                Some((target::active_tmux_pane(pid)?, target::tmux_pane_path(pid)))
+            }) else {
+                return Vec::new();
+            };
+            target::screen_terms(&pane, dir.as_deref())
+        })
+    }
+    /// The corrector's context: names on screen, then recent dictations.
+    fn correction_context(&self) -> Vec<String> {
+        let names = self.screen_terms();
+        let on_screen = (!names.is_empty()).then(|| format!("Names on screen: {}", names.join(", ")));
+        on_screen.into_iter().chain(self.recent_context.borrow().iter().cloned()).collect()
+    }
     /// What produces the final text, shown on the overlay.
     pub fn state_dir(&self) -> PathBuf {
         self.log.parent().map(Path::to_path_buf).unwrap_or_default()
@@ -200,6 +229,15 @@ impl Ctx {
             let home = std::env::var("HOME").unwrap_or_default();
             format!("{home}/.local/share/transcribe/cohere-transcribe-2.0-Q8_0.gguf")
         })
+    }
+    /// Whether the resident offline model is needed: as the final recognizer,
+    /// or, when `DICTATE_FINAL_MODEL` is set, as the ElevenLabs fallback.
+    pub(crate) fn uses_final_model(&self) -> bool {
+        match self.c("DICTATE_FINAL", "whisper").as_str() {
+            "transcribe" => true,
+            "elevenlabs" => self.cfg.get("DICTATE_FINAL_MODEL").is_some_and(|m| !m.is_empty()),
+            _ => false,
+        }
     }
     pub(crate) fn final_style(&self) -> String {
         self.c("DICTATE_FINAL_STYLE", "clean")
@@ -814,6 +852,7 @@ fn finish_stop(
     if let Some(pane_path) = locked.as_ref().and_then(|t| t.pane_path.as_deref()) {
         *ctx.locked_pane_path.borrow_mut() = Some(PathBuf::from(pane_path));
     }
+    *ctx.locked_pane.borrow_mut() = locked.as_ref().and_then(|t| t.tmux_pane.clone());
     let context_key = if ctx.c("DICTATE_CORRECT_CONTEXT", "1") == "1" {
         let key = locked
             .as_ref()
@@ -983,7 +1022,7 @@ pub fn run_shadow(ctx: &Ctx, entry: &Path) -> Result<()> {
     }
     let samples = wav::read_mono16(&entry.join("audio.wav"))?;
     let meter = crate::usage::Meter::new(&ctx.state_dir(), &ctx.cfg, "shadow");
-    let mut scribe = crate::elevenlabs::Scribe::from_config(&ctx.cfg, &ctx.terms())?;
+    let mut scribe = crate::elevenlabs::Scribe::from_config(&ctx.cfg, &ctx.terms(), &[])?;
     scribe.meter = Some(meter.clone());
     let raw = match scribe.transcribe(&samples) {
         Ok(t) => t,
@@ -1232,6 +1271,11 @@ pub(crate) fn transcribe_to_text(ctx: &Ctx, wav: &Path, entry: Option<&Path>, mo
         if ctx.c("DICTATE_FINAL", "whisper") == "transcribe" && !pass.used_fallback() {
             ctx.history.save_text(e, &raw, "transcript.cohere.raw.txt");
         }
+        // A pause pass may have used the fallback, so only a pass made here
+        // is known to be ElevenLabs' own text (fine-tuning trains on it).
+        if ctx.c("DICTATE_FINAL", "whisper") == "elevenlabs" && early.is_none() && !pass.used_fallback() {
+            ctx.history.save_text(e, &raw, "transcript.elevenlabs.raw.txt");
+        }
     }
 
     let mut text = raw.clone();
@@ -1296,7 +1340,7 @@ pub(crate) fn transcribe_to_text(ctx: &Ctx, wav: &Path, entry: Option<&Path>, mo
                 let timeout = std::time::Duration::from_secs_f64(
                     ctx.c("DICTATE_CORRECT_TIMEOUT", "5").parse().unwrap_or(5.0),
                 );
-                let recent = ctx.recent_context.borrow();
+                let recent = ctx.correction_context();
                 daemon::request_correct(&ctx.paths, &text, &ctx.terms(), &recent, timeout)
                     .or_else(|| pass.correct(&text))
             } else {
@@ -1375,13 +1419,14 @@ pub struct FinalPass {
     whisper: WhisperConfig,
     /// `DICTATE_FINAL=transcribe`: resident offline `transcribe.cpp` model
     /// (e.g. Cohere Transcribe 2.0); whisper stays the fallback on failure.
+    /// Also set as the fallback for `scribe` (`Ctx::uses_final_model`).
     transcribe: Option<(FinalTranscribe, String, String)>,
     /// `DICTATE_FINAL=elevenlabs`: recognize with ElevenLabs instead of
-    /// whisper; whisper stays the fallback when the request fails.
+    /// whisper; `transcribe`, then whisper, take over when a request fails.
     scribe: Option<std::result::Result<crate::elevenlabs::Scribe, String>>,
     /// `None`: correction is off; `Err`: on but unusable (missing key).
     corrector: Option<std::result::Result<Corrector, String>>,
-    /// Set to `true` if `DICTATE_FINAL=transcribe` fell back to Whisper on this clip.
+    /// Set to `true` if the `DICTATE_FINAL` recognizer failed on this clip and another was used.
     fallback_used: std::sync::atomic::AtomicBool,
     log: PathBuf,
     scratch: PathBuf,
@@ -1437,13 +1482,13 @@ impl FinalPass {
                 whisper.vad_threshold = ctx.c("DICTATE_VAD_THRESHOLD", "0.5");
             }
         }
-        let recent_context = ctx.recent_context.borrow().clone();
+        let recent_context = ctx.correction_context();
         let corrector = (ctx.c("DICTATE_CORRECT", "0") == "1")
             .then(|| Corrector::from_config(&ctx.cfg, &ctx.terms())
                 .map(|c| Corrector { meter: Some(meter.clone()), recent_context, ..c })
                 .map_err(|e| format!("{e:#}")));
         let final_mode = ctx.c("DICTATE_FINAL", "whisper");
-        let transcribe = (final_mode == "transcribe").then(|| {
+        let transcribe = ctx.uses_final_model().then(|| {
             let backend = match engine {
                 Some(eng) => FinalTranscribe::InProcess(eng),
                 None => FinalTranscribe::Daemon(Box::new(ctx.paths.clone())),
@@ -1451,7 +1496,7 @@ impl FinalPass {
             (backend, lang, ctx.final_style())
         });
         let scribe = (final_mode == "elevenlabs")
-            .then(|| crate::elevenlabs::Scribe::from_config(&ctx.cfg, &ctx.terms())
+            .then(|| crate::elevenlabs::Scribe::from_config(&ctx.cfg, &ctx.terms(), ctx.screen_terms())
                 .map(|mut s| { s.meter = Some(meter.clone()); s })
                 .map_err(|e| format!("{e:#}")));
         Self {
@@ -1479,7 +1524,7 @@ impl FinalPass {
         samples: &[i16],
         context: Option<&str>,
     ) -> Result<String> {
-        if let Some((FinalTranscribe::Daemon(paths), lang, style)) = &self.transcribe {
+        if let (None, Some((FinalTranscribe::Daemon(paths), lang, style))) = (&self.scribe, &self.transcribe) {
             match daemon::request_transcribe(paths, wav, from_sample, lang, style) {
                 Some(Ok(text)) => return Ok(text),
                 Some(Err(e)) => append_log(
@@ -1503,10 +1548,18 @@ impl FinalPass {
         self.recognize(samples, None)
     }
 
-    /// Recognize a segment of 16 kHz mono samples. Uses the resident
-    /// `transcribe.cpp` model or ElevenLabs when configured, falling back to
-    /// whisper on failure.
+    /// Recognize a segment of 16 kHz mono samples. Uses ElevenLabs or the
+    /// resident `transcribe.cpp` model when configured, in that order,
+    /// falling back to whisper on failure.
     pub fn recognize(&self, samples: &[i16], context: Option<&str>) -> Result<String> {
+        if let Some(scribe) = &self.scribe {
+            let res = scribe.as_ref().map_err(|e| anyhow::anyhow!("{e}")).and_then(|s| s.transcribe(samples));
+            match res {
+                Ok(text) => return Ok(text),
+                Err(e) => append_log(&self.log, &format!("note: elevenlabs failed, using the local fallback: {e:#}")),
+            }
+            self.fallback_used.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some((backend, lang, style)) = &self.transcribe {
             let res = match backend {
                 FinalTranscribe::InProcess(eng) => Some(eng.transcribe(samples, lang, style)),
@@ -1546,14 +1599,6 @@ impl FinalPass {
         if self.transcribe.is_some() {
             self.fallback_used
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
-        match &self.scribe {
-            Some(Ok(scribe)) => match scribe.transcribe(samples) {
-                Ok(text) => return Ok(text),
-                Err(e) => append_log(&self.log, &format!("note: elevenlabs failed, using whisper: {e:#}")),
-            },
-            Some(Err(e)) => append_log(&self.log, &format!("note: elevenlabs unavailable, using whisper: {e}")),
-            None => {}
         }
         use std::sync::atomic::{AtomicU64, Ordering};
         static PIECE: AtomicU64 = AtomicU64::new(0);

@@ -378,7 +378,8 @@ impl Corrector {
     }
 }
 
-const MAX_RECENT_CONTEXT_BYTES: usize = 450;
+/// Room for `Ctx::screen_terms` (at most ~1000 bytes) and two recent dictations.
+const MAX_RECENT_CONTEXT_BYTES: usize = 1500;
 const RECENT_CONTEXT_FILE: &str = "dictate-recent.json";
 const RECENT_ENTRY_MAX_CHARS: usize = 240;
 const RECENT_MAX_ENTRIES_PER_KEY: usize = 3;

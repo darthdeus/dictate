@@ -39,7 +39,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -389,7 +389,7 @@ pub fn run(load_ctx: &dyn Fn() -> Result<Ctx>) -> Result<()> {
         t.elapsed().as_secs_f64()
     );
 
-    let final_engine = if ctx.c("DICTATE_FINAL", "whisper") == "transcribe" {
+    let final_engine = if ctx.uses_final_model() {
         let path = PathBuf::from(ctx.final_model());
         let tf = Instant::now();
         let final_threads = configured_threads(&ctx, "DICTATE_FINAL_THREADS");
@@ -419,6 +419,7 @@ pub fn run(load_ctx: &dyn Fn() -> Result<Ctx>) -> Result<()> {
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).with_context(|| format!("binding {}", sock.display()))?;
     let mut recording: Option<Recording> = None;
+    let mut standby = Standby::spawn(&ctx);
     for conn in listener.incoming() {
         let Ok(mut conn) = conn else { continue };
         let mut line = String::new();
@@ -492,7 +493,7 @@ pub fn run(load_ctx: &dyn Fn() -> Result<Ctx>) -> Result<()> {
                         session = Some(s);
                         format!("error {e:#}")
                     }
-                    Ok(c) => match start(c, s, final_engine.clone()) {
+                    Ok(c) => match start(c, s, final_engine.clone(), standby.take()) {
                         Ok(r) => {
                             recording = Some(r);
                             "ok".to_string()
@@ -541,8 +542,117 @@ pub fn run(load_ctx: &dyn Fn() -> Result<Ctx>) -> Result<()> {
             other => format!("error unknown request {other:?}"),
         };
         let _ = writeln!(conn, "{reply}");
+        if recording.is_none() && !standby.as_ref().is_some_and(Standby::alive) {
+            standby = load_ctx().ok().and_then(|c| Standby::spawn(&c));
+        }
     }
     Ok(())
+}
+
+/// The recorder command for `ctx`: raw s16 frames of every channel on stdout.
+fn recorder_args(ctx: &Ctx) -> Vec<String> {
+    let mic = ctx.mic();
+    let target = (mic != "auto").then(|| ["--target".to_string(), mic]);
+    let format = ["--rate", &RATE.to_string(), "--channels", &ctx.channels().to_string(),
+        "--format", "s16", "--container", "raw", "-"].map(String::from);
+    target.into_iter().flatten().chain(format).collect()
+}
+
+fn spawn_recorder(ctx: &Ctx) -> std::io::Result<Child> {
+    Command::new("pw-record").args(recorder_args(ctx))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(log_stdio(&ctx.log))
+        .spawn()
+}
+
+/// A standby's reader: on claim it returns the recorder's stdout and the audio
+/// kept so far, or `None` when the recorder ended.
+type Handover = JoinHandle<Option<(ChildStdout, Vec<u8>)>>;
+
+/// A recorder running between dictations (`DICTATE_PREROLL_MS`), so a clip
+/// can begin just before the key press: starting `pw-record` on the press
+/// loses the first ~0.1 s, often the start of the first word. Only the last
+/// moment of audio is held, in memory; the press takes over the recorder.
+struct Standby {
+    child: Child,
+    args: Vec<String>,
+    claim: Arc<AtomicBool>,
+    /// Milliseconds after `started` of the last audio read.
+    heard: Arc<AtomicUsize>,
+    started: Instant,
+    thread: Handover,
+}
+
+/// A standby silent for longer than this lost its device.
+const STANDBY_STALE: Duration = Duration::from_millis(500);
+
+impl Standby {
+    fn spawn(ctx: &Ctx) -> Option<Self> {
+        let ms = ctx.c("DICTATE_PREROLL_MS", "0").parse::<usize>().unwrap_or(0).min(2000);
+        if ms == 0 {
+            return None;
+        }
+        let mut child = spawn_recorder(ctx).ok()?;
+        let mut out = child.stdout.take()?;
+        let frame = ctx.channels() as usize * 2;
+        let keep = RATE as usize * ms / 1000 * frame;
+        let claim = Arc::new(AtomicBool::new(false));
+        let heard = Arc::new(AtomicUsize::new(0));
+        let started = Instant::now();
+        let (claimed, last) = (claim.clone(), heard.clone());
+        let thread = std::thread::spawn(move || {
+            let kept = keep_tail(&mut out, frame, keep, || {
+                last.store(started.elapsed().as_millis() as usize, Ordering::SeqCst);
+                claimed.load(Ordering::SeqCst)
+            })?;
+            Some((out, kept))
+        });
+        Some(Self { child, args: recorder_args(ctx), claim, heard, started, thread })
+    }
+
+    fn alive(&self) -> bool {
+        let heard = Duration::from_millis(self.heard.load(Ordering::SeqCst) as u64);
+        !self.thread.is_finished() && self.started.elapsed().saturating_sub(heard) < STANDBY_STALE
+    }
+
+    /// Whether it records what `ctx` asks for and still gets audio.
+    fn usable(&self, ctx: &Ctx) -> bool {
+        self.args == recorder_args(ctx) && self.alive() && self.heard.load(Ordering::SeqCst) > 0
+    }
+
+    fn discard(mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = self.thread.join();
+    }
+}
+
+/// Reads `out`, keeping its last `keep` bytes, until `claimed` (asked after
+/// each read) says to hand over. The kept part begins on a frame boundary, so
+/// reading on from `out` continues it. `None` when the recorder ended.
+fn keep_tail(out: &mut impl Read, frame: usize, keep: usize, mut claimed: impl FnMut() -> bool) -> Option<Vec<u8>> {
+    let mut kept: Vec<u8> = Vec::with_capacity(keep * 2 + 65536);
+    let mut buf = vec![0u8; 65536];
+    let trim = |kept: &mut Vec<u8>| {
+        let extra = kept.len().saturating_sub(keep) / frame * frame;
+        kept.drain(..extra);
+    };
+    loop {
+        match out.read(&mut buf) {
+            Ok(0) => return None,
+            Ok(n) => kept.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+        if claimed() {
+            trim(&mut kept);
+            return Some(kept);
+        }
+        if kept.len() > keep * 2 {
+            trim(&mut kept);
+        }
+    }
 }
 
 /// Runs a short silent stream so the GPU pipelines for streaming and for
@@ -563,6 +673,7 @@ fn start(
     ctx: Ctx,
     session: Session,
     final_engine: Option<Arc<FinalEngine>>,
+    standby: Option<Standby>,
 ) -> std::result::Result<Recording, (Session, anyhow::Error)> {
     let channels = ctx.channels() as usize;
     let chan = ctx.chan() as usize;
@@ -573,20 +684,21 @@ fn start(
         Ok(lock) => lock,
         Err(err) => return Err((session, err)),
     };
-    let mut cmd = Command::new("pw-record");
-    let mic = ctx.mic();
-    if mic != "auto" {
-        cmd.args(["--target", &mic]);
-    }
-    cmd.args(["--rate", &RATE.to_string(), "--channels", &channels.to_string()])
-        .args(["--format", "s16", "--container", "raw", "-"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(log_stdio(&ctx.log));
     let recorder_started = Instant::now();
-    let child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => return Err((session, anyhow::anyhow!("cannot run pw-record: {e}"))),
+    let (child, preroll) = match standby {
+        Some(s) if s.usable(&ctx) => {
+            s.claim.store(true, Ordering::SeqCst);
+            (s.child, Some(s.thread))
+        }
+        other => {
+            if let Some(s) = other {
+                s.discard();
+            }
+            match spawn_recorder(&ctx) {
+                Ok(c) => (c, None),
+                Err(e) => return Err((session, anyhow::anyhow!("cannot run pw-record: {e}"))),
+            }
+        }
     };
     let stop = Arc::new(OnceLock::new());
     let recorder = child.id();
@@ -602,7 +714,7 @@ fn start(
     let live_signals = signals.clone();
     let thread = std::thread::spawn(move || {
         let mut session = session;
-        let recorder = Recorder { child, started: recorder_started, channels, chan };
+        let recorder = Recorder { child, preroll, started: recorder_started, channels, chan };
         let res = capture(&ctx, &mut session, recorder, flag, &live_signals, final_engine);
         if let Err(e) = &res {
             append_log(&ctx.log, &format!("dictate daemon: capture failed: {e:#}"));
@@ -648,6 +760,8 @@ fn cancel(r: Recording) -> Session {
 
 struct Recorder {
     child: Child,
+    /// A claimed standby's reader, about to hand over its audio and stdout.
+    preroll: Option<Handover>,
     started: Instant,
     channels: usize,
     chan: usize,
@@ -789,8 +903,13 @@ fn capture(
     signals: &LiveSignals,
     final_engine: Option<Arc<FinalEngine>>,
 ) -> Result<Captured> {
-    let Recorder { mut child, started: recorder_started, channels, chan } = recorder;
-    let out = child.stdout.take().context("recorder has no stdout")?;
+    let Recorder { mut child, preroll, started: recorder_started, channels, chan } = recorder;
+    let (out, before) = match preroll {
+        Some(t) => t.join().ok().flatten().context("the standby recorder ended")?,
+        None => (child.stdout.take().context("recorder has no stdout")?, Vec::new()),
+    };
+    let preroll_secs = (before.len() / (channels * 2)) as f64 / RATE as f64;
+    let out = std::io::Cursor::new(before).chain(out);
     let recorder_pid = child.id();
     let max_samples = (ctx.max_secs() as usize).saturating_mul(RATE as usize);
     // Selected channel as mono PCM, tailed by the overlay's level meter.
@@ -817,7 +936,7 @@ fn capture(
     let received_secs = read.samples as f64 / RATE as f64;
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
     append_log(&ctx.log, &format!(
-        "{} daemon: recorder window {:.3}s, PCM received {received_secs:.3}s before edits, first chunk {:.0} ms, longest read {:.0} ms, ended at {}",
+        "{} daemon: recorder window {:.3}s, PCM received {received_secs:.3}s before edits ({preroll_secs:.3}s of it before the press), first chunk {:.0} ms, longest read {:.0} ms, ended at {}",
         crate::history::local_iso_now(), capture_window.as_secs_f64(),
         read.first_chunk.map(|at| ms(at - recorder_started)).unwrap_or(-1.0), ms(read.longest_read),
         if read.samples == max_samples {
@@ -1948,6 +2067,32 @@ mod tests {
         let fallback = request_correct(&c.paths, "hello", "Rust", &[], Duration::from_secs(2));
         assert!(fallback.is_none());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn keep_tail_hands_over_the_last_whole_frames() {
+        /// Reads of awkward sizes, so chunks end in the middle of a frame.
+        struct Uneven(std::io::Cursor<Vec<u8>>, usize);
+        impl Read for Uneven {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1 = self.1 % 7 + 1;
+                let n = self.1.min(buf.len());
+                self.0.read(&mut buf[..n])
+            }
+        }
+        let frame = 4;
+        let pcm: Vec<u8> = (0..200u8).flat_map(|i| [i, 1, 2, 3]).collect();
+        for reads in [1, 5, 50, 97] {
+            let mut out = Uneven(std::io::Cursor::new(pcm.clone()), 0);
+            let mut n = 0;
+            let mut all = keep_tail(&mut out, frame, 40, || { n += 1; n == reads }).unwrap();
+            assert!(all.len() < 40 + frame, "{}", all.len());
+            out.read_to_end(&mut all).unwrap();
+            assert_eq!(all.len() % frame, 0);
+            assert!(pcm.ends_with(&all), "misaligned after {reads} reads");
+        }
+        let mut out = std::io::Cursor::new(pcm);
+        assert!(keep_tail(&mut out, frame, 40, || false).is_none(), "a dead recorder hands over nothing");
     }
 
     #[test]

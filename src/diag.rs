@@ -160,7 +160,7 @@ pub fn cmd_doctor(ctx: &Ctx) -> i32 {
     } else {
         show(Level::Warn, format!("stream model missing: {sm}"));
     }
-    if ctx.c("DICTATE_FINAL", "whisper") == "transcribe" {
+    if ctx.uses_final_model() {
         let fm = ctx.final_model();
         if Path::new(&fm).exists() {
             show(Level::Ok, format!("final model {fm} (style={})", ctx.final_style()));
@@ -183,7 +183,7 @@ pub fn cmd_doctor(ctx: &Ctx) -> i32 {
         show(Level::Ok, "server not used by parakeet engine".into());
     } else if server_up(&ctx.server()) {
         show(Level::Ok, format!("server {} (resident)", ctx.server()));
-    } else if ctx.c("DICTATE_FINAL", "whisper") == "transcribe" {
+    } else if ctx.uses_final_model() {
         show(Level::Ok, format!("server {} not running (using resident transcribe final model)", ctx.server()));
     } else {
         show(Level::Warn, format!("server {} unreachable — falling back to whisper-cli", ctx.server()));

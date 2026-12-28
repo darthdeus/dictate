@@ -71,14 +71,20 @@ Transcribe 2.0) pin upstream `handy-computer/transcribe.cpp` (`0.6.0` in
 compiler for the transcribe.cpp streaming engine): `nix-shell --run 'cargo
 build --release'`.
 
-If `~/.local/bin/dictate` points to this checkout's `target/release/dictate`,
-`./bin/dictate-reload` builds the release binary and reloads `dictate-daemon`
-and `dictate-hotkey` if they are running an older binary (pass `--all` to
-also reload `whisper-server`). The `dictate-build-watch` user service,
-where configured, uses Watchexec to detect a newly published release binary
-and invokes `bin/dictate-reload --if-changed`. Dictate holds a shared lock
-during capture and delivery. The reloader takes that lock exclusively
-before restarting the services.
+To run the services from a stable copy, point `~/.local/bin/dictate` at
+`~/.local/lib/dictate/dictate` (`DICTATE_INSTALL_DIR` changes the directory).
+`./bin/dictate-reload` builds the release binary, copies it there, and reloads
+`dictate-daemon` and `dictate-hotkey` if they are running an older binary (pass
+`--all` to also reload `whisper-server`). `cargo clean` then leaves the
+installed copy working. A command link straight to this checkout's
+`target/release/dictate` is still supported, but breaks when `target/` is
+cleaned. The copy still uses the overlay scripts in this checkout.
+
+To deploy after every plain `cargo build --release`, have a systemd user path
+unit with `PathChanged=<checkout>/target/release/dictate` start a oneshot
+service that runs `bin/dictate-reload --if-changed`. Dictate holds a shared
+lock during capture and delivery. The reloader takes that lock exclusively
+before replacing the binary and restarting the services.
 
 Install Whisper.cpp and a model separately. The upstream project documents the
 same build and model-download flow in its [README](https://github.com/ggml-org/whisper.cpp/blob/master/README.md):
@@ -225,7 +231,8 @@ With `dictate daemon` running, the live preview comes from the Nemotron
 streaming model (transcribe.cpp, `DICTATE_STREAM_MODEL`), and the final pass
 (whisper, `DICTATE_FINAL=transcribe` with a resident offline `transcribe.cpp`
 GGUF such as Cohere Transcribe 2.0 via `DICTATE_FINAL_MODEL` and
-`DICTATE_FINAL_STYLE=clean|verbatim`, or `DICTATE_FINAL=elevenlabs`, then the
+`DICTATE_FINAL_STYLE=clean|verbatim`, or `DICTATE_FINAL=elevenlabs`, which
+falls back to `DICTATE_FINAL_MODEL` when that is set, then the
 optional `DICTATE_CORRECT` LLM correction) already runs during pauses, so a
 dictation that ends in a pause is ready on release. Each pause pass recognizes
 only the audio since
@@ -272,6 +279,16 @@ root (comma- or newline-separated terms; blank lines and `#` comments are
 ignored). When dictating inside a tmux pane, `dictate` walks up to the repo's
 `.git` boundary and merges those terms into the active glossary alongside
 `DICTATE_TERMS`. Set `DICTATE_REPO_TERMS=0` to disable per-repo loading.
+
+`DICTATE_SCREEN_TERMS=1` (default `0`) also reads the target tmux pane when a
+dictation ends, and passes names visible there (identifiers, capitalised words,
+the repository and branch) to ElevenLabs and to the correction model. Hashes,
+ids and strings that look like keys are left out, but with a cloud service
+configured, words from your screen do leave the machine.
+
+`DICTATE_PREROLL_MS` (default `0`, e.g. `400`) starts each clip that long before
+the key press, so the first word is not cut off. The daemon then keeps the
+microphone open between dictations and holds only that much audio, in memory.
 
 The GTK overlay (`bin/dictate-overlay`, `lib/dictate-overlay/overlay.py`) is
 built on first use and stays resident by default (`DICTATE_OSD_IDLE_EXIT_SECS`,

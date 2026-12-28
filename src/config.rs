@@ -79,6 +79,8 @@ pub fn known_keys() -> HashSet<&'static str> {
         "DICTATE_PREVIEW_TERMS",
         "DICTATE_PW",
         "DICTATE_REPO_TERMS",
+        "DICTATE_SCREEN_TERMS",
+        "DICTATE_PREROLL_MS",
         "DICTATE_SERVER",
         "DICTATE_STREAM",
         "DICTATE_STREAM_GATE",
