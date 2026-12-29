@@ -21,6 +21,7 @@ pub mod history;
 pub mod hotkey;
 pub mod learn;
 pub mod learn_match;
+pub mod openai_live;
 pub mod overlay;
 pub mod paths;
 pub mod pipeline;

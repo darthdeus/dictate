@@ -54,6 +54,8 @@ pub struct Ctx {
     /// Set by an incremental `stop`: the daemon's pause segments used and
     /// the seconds of audio after them recognized at stop (0: none).
     pub tail: std::cell::Cell<Option<(usize, f64)>>,
+    /// Set when `openai-live` produced the final transcript: commit -> completed wait in ms.
+    pub live_ms: std::cell::Cell<Option<f64>>,
     /// Who corrected the pasted text (`groq`, `cerebras`), or
     /// `failed`; `None` when correction is off.
     pub corrected_by: std::cell::RefCell<Option<String>>,
@@ -111,6 +113,7 @@ impl Ctx {
             command_started: now_unix(),
             timing_active: std::cell::Cell::new(false),
             tail: std::cell::Cell::new(None),
+            live_ms: std::cell::Cell::new(None),
             corrected_by: std::cell::RefCell::new(None),
             correct_failures: std::cell::RefCell::new(None),
             join: std::cell::Cell::new(Join::Paragraph),
@@ -246,7 +249,9 @@ impl Ctx {
     pub(crate) fn uses_final_model(&self) -> bool {
         match self.c("DICTATE_FINAL", "whisper").as_str() {
             "transcribe" => true,
-            "elevenlabs" => self.cfg.get("DICTATE_FINAL_MODEL").is_some_and(|m| !m.is_empty()),
+            "elevenlabs" | "openai-live" => {
+                self.cfg.get("DICTATE_FINAL_MODEL").is_some_and(|m| !m.is_empty())
+            }
             _ => false,
         }
     }
@@ -258,6 +263,10 @@ impl Ctx {
             "elevenlabs" => format!(
                 "Rust \u{b7} final: elevenlabs {}",
                 self.c("DICTATE_ELEVENLABS_MODEL", crate::elevenlabs::DEFAULT_MODEL)
+            ),
+            "openai-live" => format!(
+                "Rust \u{b7} final: openai {}",
+                self.c("DICTATE_OPENAI_MODEL", crate::openai_live::DEFAULT_MODEL)
             ),
             "transcribe" => {
                 let stem = Path::new(&self.final_model())
@@ -1365,11 +1374,15 @@ fn notify_done(ctx: &Ctx, label: &str, raw: &str, text: &str, entry: Option<&Pat
     }
     let engine = match ctx.c("DICTATE_FINAL", "whisper").as_str() {
         "elevenlabs" => "elevenlabs",
+        "openai-live" => "openai-live",
         "transcribe" => "cohere2",
         _ => "whisper",
     };
     let tail = ctx.tail.get();
-    if at("early_pass_used").is_some() {
+    let live_ms = ctx.live_ms.get();
+    if let Some(ms) = live_ms {
+        parts.push(format!("{engine}\t{:.2}\ts", ms / 1000.0));
+    } else if at("early_pass_used").is_some() {
         parts.push("final pass\tin pause\t".into());
     } else if let Some(ms) = span("transcription_started", "transcription_finished") {
         // Incremental: only the audio after the last pause was left to recognize.
@@ -1415,9 +1428,14 @@ fn notify_done(ctx: &Ctx, label: &str, raw: &str, text: &str, entry: Option<&Pat
         id: entry.and_then(|e| e.file_name()).map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
         audio_secs,
         setup: ctx.final_label(),
-        early_used: at("early_pass_used").is_some(),
+        early_used: live_ms.is_none() && at("early_pass_used").is_some(),
         total_ms: total_secs * 1000.0,
-        recognizer_ms: at("early_pass_used").is_none().then(|| span("transcription_started", "transcription_finished")).flatten(),
+        recognizer_ms: live_ms.or_else(|| {
+            at("early_pass_used")
+                .is_none()
+                .then(|| span("transcription_started", "transcription_finished"))
+                .flatten()
+        }),
         correction_ms: at("early_pass_used").is_none().then(|| span("correction_started", "correction_finished")).flatten(),
         paste_ms: span("text_ready", "delivery_returned"),
         segments: tail.map_or(0, |t| t.0),
@@ -1510,6 +1528,7 @@ pub(crate) fn transcribe_to_text(ctx: &Ctx, wav: &Path, entry: Option<&Path>, mo
         }
         (Some(e), _) => {
             ctx.mark("early_pass_used");
+            ctx.live_ms.set(e.live_ms);
             ctx.tail.set((e.segments > 0).then_some((e.segments, 0.0)));
             Ok(e.raw.clone())
         }
@@ -1730,6 +1749,9 @@ pub struct EarlyPass {
     /// Pause segments recognized (incremental passes only).
     #[serde(default)]
     pub segments: usize,
+    /// Present when `openai-live` produced this transcript: `commit -> completed` ms.
+    #[serde(default)]
+    pub live_ms: Option<f64>,
 }
 
 impl FinalPass {

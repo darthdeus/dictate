@@ -527,6 +527,7 @@ struct LiveSignals {
     edits: EditMarks,
     retarget: AtomicBool,
     divert: AtomicBool,
+    cancelled: AtomicBool,
     /// The configured microphone is not connected.
     mic_missing: AtomicBool,
 }
@@ -938,6 +939,7 @@ fn stop(r: Recording) -> (Session, String) {
 
 /// Ends a recording like `stop` but keeps nothing: no wav, no early pass.
 fn cancel(r: Recording) -> Session {
+    r.signals.cancelled.store(true, Ordering::SeqCst);
     let _ = r.stop.set(Instant::now());
     crate::state::send_int(r.recorder);
     let (session, _) = r.thread.join().expect("dictate daemon: capture thread panicked");
@@ -1191,6 +1193,7 @@ fn process_capture(
     let mut stream = if live_stream { Some(session.stream(&run, &opts)?) } else { None };
     let mut audio: Vec<i16> = Vec::with_capacity(RATE as usize * 60);
     let mut early = EarlyWorker::with_engine(ctx, final_model.clone());
+    let live_api = crate::openai_live::LiveSession::start(ctx);
     let fixes = crate::boost::PreviewFixes::load();
     let max_lag = preview_max_lag(ctx);
     let mut preview_paused = !live_stream;
@@ -1245,6 +1248,9 @@ fn process_capture(
                     editor.apply(ctx, &mut audio, from, final_model.clone());
                     // What follows the cut is a fresh dictation.
                     early = EarlyWorker::with_engine(ctx, final_model.clone());
+                    if let Some(ref l) = live_api {
+                        l.reset();
+                    }
                     preview_prefix.clear();
                     if stop.get().is_none() && live_stream {
                         drop(stream);
@@ -1255,6 +1261,11 @@ fn process_capture(
                 _ => {}
             }
             redraw = true;
+        }
+        if instruction.is_none() && !signals.cancelled.load(Ordering::SeqCst) {
+            if let Some(ref l) = live_api {
+                l.push(&mono);
+            }
         }
         // On release, keep the queued audio and let the final pass recognize
         // it. Any edit markers already in the queue still apply.
@@ -1304,7 +1315,8 @@ fn process_capture(
         } else {
             false
         };
-        if stream_changed || early_changed || redraw {
+        let live_api_changed = live_api.as_ref().is_some_and(|l| l.take_dirty());
+        if stream_changed || early_changed || live_api_changed || redraw {
             match instruction {
                 Some((_, before)) => {
                     let said = match stream.as_ref() {
@@ -1317,14 +1329,22 @@ fn process_capture(
                     overlay.show_as("Edit instruction", &editor.text(), &fixes.apply(&said), buffering);
                 }
                 None => {
-                    let (live_committed, live_tentative) = match stream.as_ref() {
-                        Some(s) => {
-                            let t = s.text();
-                            combine_preview(&preview_prefix, preview_paused, &t.committed, &t.tentative)
-                        }
-                        None => (preview_prefix.clone(), String::new()),
+                    let live_api_text = live_api
+                        .as_ref()
+                        .map(|l| l.preview_text())
+                        .unwrap_or_default();
+                    let (committed, tentative) = if !live_api_text.trim().is_empty() {
+                        (live_api_text, String::new())
+                    } else {
+                        let (live_committed, live_tentative) = match stream.as_ref() {
+                            Some(s) => {
+                                let t = s.text();
+                                combine_preview(&preview_prefix, preview_paused, &t.committed, &t.tentative)
+                            }
+                            None => (preview_prefix.clone(), String::new()),
+                        };
+                        early.preview(&live_committed, &live_tentative)
                     };
-                    let (committed, tentative) = early.preview(&live_committed, &live_tentative);
                     let committed = crate::segment::join(&editor.text(), &fixes.apply(&committed));
                     let label = if editor.pending() {
                         "Applying edit".to_string()
@@ -1350,7 +1370,25 @@ fn process_capture(
     // 640 ms of the release (2026-10-22). Dropping the stream resets it.
     drop(stream);
     let t = Instant::now();
-    let early = early.finish(&ctx.log, &audio);
+    let min_peak = ctx.c("DICTATE_MIN_PEAK", "-45").parse().unwrap_or(-45.0);
+    let early = if let Some(l) = live_api {
+        if signals.cancelled.load(Ordering::SeqCst) {
+            l.cancel();
+            None
+        } else {
+            l.finish(&audio, min_peak).map(|res| {
+                let clean = crate::text::clean_whisper_text(&res.transcript);
+                EarlyPass {
+                    raw: res.transcript,
+                    clean,
+                    live_ms: Some(res.commit_ms),
+                    ..Default::default()
+                }
+            })
+        }
+    } else {
+        early.finish(&ctx.log, &audio)
+    };
     let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
     append_log(&ctx.log, &format!(
         "{} daemon: {:.1}s captured; preview setup {:.0} ms, longest queue wait {:.0} ms, longest processing {:.0} ms ({slow_chunks} chunks over {CHUNK_MS} ms), preview pauses {preview_pauses}, {:.0} ms of audio drained after stop, early finish {:.0} ms",
@@ -1522,7 +1560,8 @@ impl EarlyWorker {
     }
 
     fn with_engine(ctx: &Ctx, final_model: Option<Arc<FinalModel>>) -> Self {
-        let on = ctx.c("DICTATE_EARLY", "1") == "1";
+        let on = ctx.c("DICTATE_EARLY", "1") == "1"
+            && ctx.c("DICTATE_FINAL", "whisper") != "openai-live";
         Self {
             pass: on.then(|| Arc::new(FinalPass::with_engine(ctx, "early", final_model))),
             incremental: ctx.c("DICTATE_INCREMENTAL", "1") == "1",
@@ -1604,6 +1643,7 @@ impl EarlyWorker {
                     corrected_by,
                     until: Some(len),
                     segments: prev.segments + 1,
+                    live_ms: None,
                 };
                 Some(Done {
                     len,

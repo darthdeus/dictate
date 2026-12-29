@@ -19,6 +19,8 @@ use crate::config::Config;
 /// ElevenLabs Scribe v2, USD per hour of audio: $0.22 base + $0.05 keyterms
 /// (elevenlabs.io/pricing/api, 2026-10-21).
 pub const ELEVENLABS_HOUR: &str = "0.27";
+/// OpenAI Realtime `gpt-live-transcribe`, USD per hour ($0.017/min).
+pub const OPENAI_HOUR: &str = "1.02";
 /// Groq qwen/qwen3.8-27b, USD per million tokens (console.groq.com, 2026-10-21).
 pub const GROQ_IN: &str = "0.80";
 pub const GROQ_OUT: &str = "4.00";
@@ -67,6 +69,7 @@ pub struct Meter {
     file: PathBuf,
     purpose: &'static str,
     pub elevenlabs_hour: f64,
+    pub openai_hour: f64,
     pub groq_in: f64,
     pub groq_out: f64,
 }
@@ -78,6 +81,7 @@ impl Meter {
             file: state_dir.join("usage.jsonl"),
             purpose,
             elevenlabs_hour: price("DICTATE_PRICE_ELEVENLABS_HOUR", ELEVENLABS_HOUR),
+            openai_hour: price("DICTATE_PRICE_OPENAI_HOUR", OPENAI_HOUR),
             groq_in: price("DICTATE_PRICE_GROQ_IN", GROQ_IN),
             groq_out: price("DICTATE_PRICE_GROQ_OUT", GROQ_OUT),
         }
