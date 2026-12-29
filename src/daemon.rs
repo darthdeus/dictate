@@ -157,6 +157,67 @@ fn handle_correct_request(mut conn: UnixStream, ctx: Ctx, req: CorrectReq) {
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
+struct ElevenLabsReq {
+    wav: String,
+    #[serde(default)]
+    from_sample: usize,
+    terms: String,
+    #[serde(default)]
+    screen_terms: Vec<String>,
+}
+
+/// Asks the resident daemon to run ElevenLabs Scribe over its warm HTTP/TLS
+/// connection pool. Returns `None` if the daemon is unavailable (or an older
+/// build that does not understand `elevenlabs`), so the caller falls back to
+/// running `Scribe` in-process.
+pub fn request_elevenlabs(
+    paths: &Paths,
+    wav: &Path,
+    from_sample: usize,
+    terms: &str,
+    screen_terms: &[String],
+    timeout: Duration,
+) -> Option<Result<String>> {
+    let payload = serde_json::to_string(&ElevenLabsReq {
+        wav: wav.display().to_string(),
+        from_sample,
+        terms: terms.to_string(),
+        screen_terms: screen_terms.to_vec(),
+    })
+    .ok()?;
+    let mut s = UnixStream::connect(socket_path(paths)).ok()?;
+    let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = s.set_read_timeout(Some(timeout.saturating_add(Duration::from_secs(5))));
+    writeln!(s, "elevenlabs {payload}").ok()?;
+    let mut reply = String::new();
+    BufReader::new(s).read_line(&mut reply).ok()?;
+    let parsed: TranscribeReply = serde_json::from_str(reply.trim()).ok()?;
+    if let Some(text) = parsed.ok {
+        return Some(Ok(text));
+    }
+    parsed.err.map(|e| Err(anyhow::anyhow!("{e}")))
+}
+
+fn handle_elevenlabs_request(mut conn: UnixStream, ctx: Ctx, req: ElevenLabsReq) {
+    let meter = crate::usage::Meter::new(&ctx.state_dir(), &ctx.cfg, "final");
+    let res = wav::read_mono16(Path::new(&req.wav)).and_then(|samples| {
+        if req.from_sample >= samples.len() {
+            return Ok(String::new());
+        }
+        let mut scribe = crate::elevenlabs::Scribe::from_config(&ctx.cfg, &req.terms, &req.screen_terms)?;
+        scribe.meter = Some(meter);
+        scribe.transcribe(&samples[req.from_sample..])
+    });
+    let reply = match res {
+        Ok(text) => TranscribeReply { ok: Some(text), err: None },
+        Err(e) => TranscribeReply { ok: None, err: Some(format!("{e:#}")) },
+    };
+    if let Ok(json) = serde_json::to_string(&reply) {
+        let _ = writeln!(conn, "{json}");
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
 struct TranscribeReq {
     wav: String,
     #[serde(default)]
@@ -526,6 +587,34 @@ pub fn run(load_ctx: &dyn Fn() -> Result<Ctx>) -> Result<()> {
                     if let Ok(json) = serde_json::to_string(&TranscribeReply {
                         ok: None,
                         err: Some(format!("invalid transcribe request: {e}")),
+                    }) {
+                        let _ = writeln!(conn, "{json}");
+                    }
+                    continue;
+                }
+            }
+        }
+        if let Some(payload) = trimmed.strip_prefix("elevenlabs ") {
+            match serde_json::from_str::<ElevenLabsReq>(payload) {
+                Ok(req) => match load_ctx() {
+                    Ok(c) => {
+                        std::thread::spawn(move || handle_elevenlabs_request(conn, c, req));
+                        continue;
+                    }
+                    Err(e) => {
+                        if let Ok(json) = serde_json::to_string(&TranscribeReply {
+                            ok: None,
+                            err: Some(format!("{e:#}")),
+                        }) {
+                            let _ = writeln!(conn, "{json}");
+                        }
+                        continue;
+                    }
+                },
+                Err(e) => {
+                    if let Ok(json) = serde_json::to_string(&TranscribeReply {
+                        ok: None,
+                        err: Some(format!("invalid elevenlabs request: {e}")),
                     }) {
                         let _ = writeln!(conn, "{json}");
                     }

@@ -1352,8 +1352,13 @@ fn notify_done(ctx: &Ctx, label: &str, raw: &str, text: &str, entry: Option<&Pat
     let marks = release_marks(ctx);
     let at = |e: &str| marks.iter().find(|(n, _)| n == e).map(|(_, t)| *t);
     let span = |a: &str, b: &str| Some((at(b)? - at(a)?) * 1000.0);
+    // Measure total release->paste latency at `delivery_returned` (not after
+    // post-paste stats/history scans).
+    let total_secs = at("delivery_returned")
+        .map(|t| (t - ctx.command_started).max(0.0))
+        .unwrap_or_else(|| (now_unix() - ctx.command_started).max(0.0));
     // Rows of "label\tvalue\tunit" for the card's table; a line without tabs is a note.
-    let mut parts = vec![format!("total\t{:.2}\ts", now_unix() - ctx.command_started)];
+    let mut parts = vec![format!("total\t{:.2}\ts", total_secs)];
     let wav = entry.map(|e| e.join("audio.wav")).filter(|p| p.exists()).unwrap_or_else(|| ctx.paths.wav.clone());
     if let Ok(samples) = wav::read_mono16(&wav) {
         parts.push(mic_row(&samples));
@@ -1411,7 +1416,7 @@ fn notify_done(ctx: &Ctx, label: &str, raw: &str, text: &str, entry: Option<&Pat
         audio_secs,
         setup: ctx.final_label(),
         early_used: at("early_pass_used").is_some(),
-        total_ms: (now_unix() - ctx.command_started) * 1000.0,
+        total_ms: total_secs * 1000.0,
         recognizer_ms: at("early_pass_used").is_none().then(|| span("transcription_started", "transcription_finished")).flatten(),
         correction_ms: at("early_pass_used").is_none().then(|| span("correction_started", "correction_finished")).flatten(),
         paste_ms: span("text_ready", "delivery_returned"),
@@ -1693,6 +1698,9 @@ pub struct FinalPass {
     /// `DICTATE_FINAL=elevenlabs`: recognize with ElevenLabs instead of
     /// whisper; `transcribe`, then whisper, take over when a request fails.
     scribe: Option<std::result::Result<crate::elevenlabs::Scribe, String>>,
+    /// Daemon socket context for routing `dictate stop`'s ElevenLabs call over
+    /// `dictate-daemon`'s warm HTTP/TLS pool (`None` inside the daemon itself).
+    scribe_daemon: Option<(Paths, String, Vec<String>)>,
     /// `None`: correction is off; `Err`: on but unusable (missing key).
     corrector: Option<std::result::Result<Corrector, String>>,
     /// Set to `true` if the `DICTATE_FINAL` recognizer failed on this clip and another was used.
@@ -1757,6 +1765,7 @@ impl FinalPass {
                 .map(|c| Corrector { meter: Some(meter.clone()), recent_context, ..c })
                 .map_err(|e| format!("{e:#}")));
         let final_mode = ctx.c("DICTATE_FINAL", "whisper");
+        let in_daemon = model.is_some() || purpose != "final";
         let transcribe = ctx.uses_final_model().then(|| {
             let backend = match model {
                 Some(model) => FinalTranscribe::InProcess(model),
@@ -1764,14 +1773,32 @@ impl FinalPass {
             };
             (backend, lang, ctx.final_style())
         });
-        let scribe = (final_mode == "elevenlabs")
-            .then(|| crate::elevenlabs::Scribe::from_config(&ctx.cfg, &ctx.terms(), ctx.screen_terms())
-                .map(|mut s| { s.meter = Some(meter.clone()); s })
-                .map_err(|e| format!("{e:#}")));
+        let terms_for_scribe = (final_mode == "elevenlabs").then(|| ctx.terms());
+        let screen_for_scribe = (final_mode == "elevenlabs").then(|| ctx.screen_terms().to_vec());
+        let scribe = (final_mode == "elevenlabs").then(|| {
+            crate::elevenlabs::Scribe::from_config(
+                &ctx.cfg,
+                terms_for_scribe.as_deref().unwrap_or(""),
+                screen_for_scribe.as_deref().unwrap_or(&[]),
+            )
+            .map(|mut s| {
+                s.meter = Some(meter.clone());
+                s
+            })
+            .map_err(|e| format!("{e:#}"))
+        });
+        let scribe_daemon = (!in_daemon && final_mode == "elevenlabs").then(|| {
+            (
+                ctx.paths.clone(),
+                terms_for_scribe.unwrap_or_default(),
+                screen_for_scribe.unwrap_or_default(),
+            )
+        });
         Self {
             whisper,
             transcribe,
             scribe,
+            scribe_daemon,
             corrector,
             fallback_used: std::sync::atomic::AtomicBool::new(false),
             log: ctx.log.clone(),
@@ -1793,6 +1820,28 @@ impl FinalPass {
         samples: &[i16],
         context: Option<&str>,
     ) -> Result<String> {
+        if let (Some(Ok(scribe)), Some((paths, terms, screen))) = (&self.scribe, &self.scribe_daemon) {
+            if let Some(res) = daemon::request_elevenlabs(
+                paths,
+                wav,
+                from_sample,
+                terms,
+                screen,
+                scribe.timeout(),
+            ) {
+                match res {
+                    Ok(text) => return Ok(text),
+                    Err(e) => {
+                        append_log(
+                            &self.log,
+                            &format!("note: elevenlabs failed, using the local fallback: {e:#}"),
+                        );
+                        self.fallback_used.store(true, std::sync::atomic::Ordering::Relaxed);
+                        return self.recognize_after_scribe(samples, context);
+                    }
+                }
+            }
+        }
         if let (None, Some((FinalTranscribe::Daemon(paths), lang, style))) = (&self.scribe, &self.transcribe) {
             match daemon::request_transcribe(paths, wav, from_sample, lang, style) {
                 Some(Ok(text)) => return Ok(text),
@@ -1829,6 +1878,10 @@ impl FinalPass {
             }
             self.fallback_used.store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        self.recognize_after_scribe(samples, context)
+    }
+
+    fn recognize_after_scribe(&self, samples: &[i16], context: Option<&str>) -> Result<String> {
         if let Some((backend, lang, style)) = &self.transcribe {
             let res = match backend {
                 FinalTranscribe::InProcess(model) => Some(model.transcribe(samples, lang, style)),

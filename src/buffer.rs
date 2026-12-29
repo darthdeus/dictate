@@ -249,29 +249,54 @@ pub fn restore(state_dir: &Path, rundir: &Path) -> Result<Option<Buffer>> {
     Ok(Some(merged))
 }
 
+fn pretty_key(spec: &str) -> String {
+    let lower = spec.to_ascii_lowercase();
+    if let Some(prefix) = lower.strip_suffix("+f19") {
+        format!("{prefix}+caps")
+    } else if lower == "f19" {
+        "caps".to_string()
+    } else {
+        lower
+    }
+}
+
 /// Builds a concise hotkey hint for the overlay dock from `DICTATE_HOTKEYS`.
 pub fn dock_hint(hotkeys: &str, layer2: &str) -> String {
-    let find = |spec: &str, target: &str| -> Option<String> {
-        spec.split_whitespace().find_map(|pair| {
-            let (k, a) = pair.split_once('=')?;
-            (a == target).then(|| k.to_ascii_lowercase())
-        })
+    let find_all = |spec: &str, target: &str| -> Vec<String> {
+        spec.split_whitespace()
+            .filter_map(|pair| {
+                let (k, a) = pair.split_once('=')?;
+                (a == target).then(|| pretty_key(k))
+            })
+            .collect()
     };
     let mut parts = Vec::new();
-    if let Some(k) = find(hotkeys, "buffer-paste") {
-        parts.push(format!("{k} paste"));
-    } else if let Some(k) = find(layer2, "buffer-paste") {
-        parts.push(format!("layer+{k} paste"));
+    let paste = find_all(hotkeys, "buffer-paste");
+    if !paste.is_empty() {
+        parts.push(format!("{} paste", paste.join("/")));
+    } else {
+        let l2 = find_all(layer2, "buffer-paste");
+        if !l2.is_empty() {
+            parts.push(format!("layer+{} paste", l2.join("/")));
+        }
     }
-    if let Some(k) = find(hotkeys, "buffer-pop") {
-        parts.push(format!("{k} undo"));
-    } else if let Some(k) = find(layer2, "buffer-pop") {
-        parts.push(format!("layer+{k} undo"));
+    let pop = find_all(hotkeys, "buffer-pop");
+    if !pop.is_empty() {
+        parts.push(format!("{} undo", pop.join("/")));
+    } else {
+        let l2 = find_all(layer2, "buffer-pop");
+        if !l2.is_empty() {
+            parts.push(format!("layer+{} undo", l2.join("/")));
+        }
     }
-    if let Some(k) = find(hotkeys, "buffer-clear") {
-        parts.push(format!("{k} clear"));
-    } else if let Some(k) = find(layer2, "buffer-clear") {
-        parts.push(format!("layer+{k} clear"));
+    let clear = find_all(hotkeys, "buffer-clear");
+    if !clear.is_empty() {
+        parts.push(format!("{} clear", clear.join("/")));
+    } else {
+        let l2 = find_all(layer2, "buffer-clear");
+        if !l2.is_empty() {
+            parts.push(format!("layer+{} clear", l2.join("/")));
+        }
     }
     if parts.is_empty() {
         "dictate buffer paste · pop · clear".to_string()
@@ -373,10 +398,10 @@ mod tests {
     #[test]
     fn dock_hint_reflects_configured_bindings() {
         let hint = dock_hint(
-            "f19=talk f17=talk-buffer f15=buffer-paste f14=buffer-pop",
+            "f19=talk alt+f19=buffer-paste f17=talk-buffer f15=buffer-paste f14=buffer-pop",
             "f16=buffer-clear",
         );
-        assert_eq!(hint, "f15 paste · f14 undo · layer+f16 clear");
+        assert_eq!(hint, "alt+caps/f15 paste · f14 undo · layer+f16 clear");
         assert_eq!(
             dock_hint("f19=talk", ""),
             "dictate buffer paste · pop · clear"

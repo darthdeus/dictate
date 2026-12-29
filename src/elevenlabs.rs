@@ -2,7 +2,9 @@
 //! Best accuracy in the 2026-12-28 bench (46 read-aloud clips: 3.2% WER vs
 //! 5.5% for Cohere Transcribe 2.0 + LLM correction), at ~0.8 s per request.
 //! The gain comes from the keyterms: without them it is no better than the
-//! local model. A warm connection does not make it faster. The key is
+//! local model. Requests share a pooled `ureq::Agent` inside `dictate-daemon`
+//! (used by both incremental pause passes and `dictate stop`) to avoid cold
+//! DNS/TCP/TLS handshakes and TCP slow-start on large WAV uploads. The key is
 //! `ELEVENLABS_API_KEY` from the environment or the private keys file.
 
 use anyhow::{Context, Result};
@@ -50,6 +52,10 @@ impl Scribe {
         &self.model
     }
 
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
     /// Text for 16 kHz mono samples, sent whole (no 30 s window to respect).
     pub fn transcribe(&self, samples: &[i16]) -> Result<String> {
         let mut wav = Vec::new();
@@ -83,18 +89,47 @@ impl Scribe {
     }
 
     fn request(&self, boundary: &str, body: &[u8]) -> Result<serde_json::Value> {
-        Ok(ureq::post(URL)
-            .timeout(self.timeout)
-            .set("xi-api-key", &self.key)
-            .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
-            .send_bytes(body)
-            .map_err(|e| match e {
-                ureq::Error::Status(code, r) => anyhow::anyhow!("HTTP {code}: {}",
-                    r.into_string().unwrap_or_default().chars().take(200).collect::<String>()),
-                ureq::Error::Transport(t) => anyhow::anyhow!("{}", t.kind()),
-            })?
-            .into_json()?)
+        let content_type = format!("multipart/form-data; boundary={boundary}");
+        for attempt in 0..2 {
+            let res = shared_agent()
+                .post(URL)
+                .timeout(self.timeout)
+                .set("xi-api-key", &self.key)
+                .set("Content-Type", &content_type)
+                .send_bytes(body);
+            match res {
+                Ok(r) => return Ok(r.into_json()?),
+                // A pooled keep-alive socket closed by the peer while idle fails
+                // immediately with Io on POST; ureq drops it from the pool, so one
+                // retry opens a fresh connection cleanly.
+                Err(ureq::Error::Transport(ref t))
+                    if attempt == 0 && t.kind() == ureq::ErrorKind::Io =>
+                {
+                    continue;
+                }
+                Err(e) => {
+                    return Err(match e {
+                        ureq::Error::Status(code, r) => anyhow::anyhow!(
+                            "HTTP {code}: {}",
+                            r.into_string().unwrap_or_default().chars().take(200).collect::<String>()
+                        ),
+                        ureq::Error::Transport(t) => anyhow::anyhow!("{}", t.kind()),
+                    });
+                }
+            }
+        }
+        unreachable!()
     }
+}
+
+fn shared_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .max_idle_connections(4)
+            .max_idle_connections_per_host(2)
+            .build()
+    })
 }
 
 fn keyterms(terms: &str, screen: &[String], max: usize) -> Vec<String> {

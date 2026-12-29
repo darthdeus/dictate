@@ -159,6 +159,37 @@ enum Mode {
     Talking = 3,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Binding {
+    key: u8,
+    mods: KeyButMask,
+    action: Action,
+}
+
+fn hotkey_mods(mask: KeyButMask) -> KeyButMask {
+    mask & (KeyButMask::SHIFT | KeyButMask::CONTROL | KeyButMask::MOD1 | KeyButMask::MOD4)
+}
+
+/// X keycode + optional modifier prefix (`alt+`, `ctrl+`, `shift+`, `super+`),
+/// e.g. `f19` or `alt+f19`.
+fn parse_key_spec(spec: &str) -> Option<(u8, KeyButMask)> {
+    let mut parts = spec.split('+').peekable();
+    let mut mods = KeyButMask::default();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            return Some((keycode(part)?, mods));
+        }
+        match part.to_ascii_lowercase().as_str() {
+            "shift" => mods |= KeyButMask::SHIFT,
+            "ctrl" | "control" => mods |= KeyButMask::CONTROL,
+            "alt" | "mod1" => mods |= KeyButMask::MOD1,
+            "super" | "win" | "mod4" => mods |= KeyButMask::MOD4,
+            _ => return None,
+        }
+    }
+    None
+}
+
 /// X keycode for a key name: f13-f24 (evdev KEY_F13 = 183, + 8) or a number.
 fn keycode(name: &str) -> Option<u8> {
     let name = name.to_ascii_lowercase();
@@ -209,12 +240,13 @@ fn parse_double_tap(spec: &str) -> Result<Option<Action>> {
     }
 }
 
-fn parse_bindings(s: &str) -> Result<Vec<(u8, Action)>> {
+fn parse_bindings(s: &str) -> Result<Vec<Binding>> {
     s.split_whitespace()
         .map(|b| {
             let (key, action) = b.split_once('=').with_context(|| format!("{b:?}: expected key=action"))?;
-            let code = keycode(key).with_context(|| format!("{key:?}: expected f13-f24 or a keycode"))?;
-            Ok((code, parse_action(action)?))
+            let (code, mods) = parse_key_spec(key)
+                .with_context(|| format!("{key:?}: expected [mod+]f13-f24 or a keycode"))?;
+            Ok(Binding { key: code, mods, action: parse_action(action)? })
         })
         .collect()
 }
@@ -224,9 +256,9 @@ fn parse_bindings(s: &str) -> Result<Vec<(u8, Action)>> {
 struct Bindings {
     path: Option<PathBuf>,
     stamp: Option<SystemTime>,
-    keys: Vec<(u8, Action)>,
-    layer2: Vec<(u8, Action)>,
-    talking: Vec<(u8, Action)>,
+    keys: Vec<Binding>,
+    layer2: Vec<Binding>,
+    talking: Vec<Binding>,
     double_tap: Option<Action>,
     double_tap_window: Duration,
     tap_hold_delay: Duration,
@@ -309,10 +341,13 @@ impl Bindings {
     }
 
     fn base(&self, detail: u32) -> Option<&Action> {
-        self.keys.iter().find(|(k, _)| *k as u32 == detail).map(|(_, a)| a)
+        self.keys
+            .iter()
+            .find(|b| b.key as u32 == detail && b.mods == KeyButMask::default())
+            .map(|b| &b.action)
     }
 
-    fn table(&self, mode: Mode) -> &[(u8, Action)] {
+    fn table(&self, mode: Mode) -> &[Binding] {
         match mode {
             Mode::Base => &self.keys,
             Mode::Layer => &self.layer2,
@@ -320,11 +355,38 @@ impl Bindings {
         }
     }
 
-    /// The binding in effect, and its layer: a key without a binding in
-    /// `mode` keeps its layer 1 one.
-    fn action(&self, detail: u32, mode: Mode) -> Option<(&Action, Mode)> {
-        match self.table(mode).iter().find(|(k, _)| *k as u32 == detail) {
-            Some((_, a)) => Some((a, mode)),
+    fn match_modified(table: &[Binding], detail: u32, mods: KeyButMask) -> Option<&Action> {
+        table
+            .iter()
+            .filter(|b| b.key as u32 == detail && b.mods != KeyButMask::default() && mods.contains(b.mods))
+            .max_by_key(|b| u16::from(b.mods).count_ones())
+            .map(|b| &b.action)
+    }
+
+    fn match_plain(table: &[Binding], detail: u32) -> Option<&Action> {
+        table
+            .iter()
+            .find(|b| b.key as u32 == detail && b.mods == KeyButMask::default())
+            .map(|b| &b.action)
+    }
+
+    /// The binding in effect, and its layer: modifier-qualified bindings win
+    /// over plain ones, and a key without a binding in `mode` keeps its
+    /// layer 1 one.
+    fn action(&self, detail: u32, mods: KeyButMask, mode: Mode) -> Option<(&Action, Mode)> {
+        let mods = hotkey_mods(mods);
+        if mods != KeyButMask::default() {
+            if let Some(a) = Self::match_modified(self.table(mode), detail, mods) {
+                return Some((a, mode));
+            }
+            if mode != Mode::Base {
+                if let Some(a) = Self::match_modified(&self.keys, detail, mods) {
+                    return Some((a, Mode::Base));
+                }
+            }
+        }
+        match Self::match_plain(self.table(mode), detail) {
+            Some(a) => Some((a, mode)),
             None => self.base(detail).map(|a| (a, Mode::Base)),
         }
     }
@@ -334,9 +396,9 @@ impl Bindings {
     fn grid(&self, mode: Mode, held: Option<u32>) -> serde_json::Value {
         let cells: Vec<_> = PAD.iter().map(|&k| {
             let base = self.base(k as u32);
-            let (label, kind) = match (self.table(mode).iter().find(|(c, _)| *c == k), base) {
+            let (label, kind) = match (Self::match_plain(self.table(mode), k as u32), base) {
                 (_, Some(a)) if held == Some(k as u32) => (a.label(), "layer"),
-                (Some((_, a)), _) => (a.label(), "action"),
+                (Some(a), _) => (a.label(), "action"),
                 (None, Some(a)) => (a.label(), "empty"),
                 (None, None) => ("—".to_string(), "empty"),
             };
@@ -593,7 +655,8 @@ pub fn run() -> Result<()> {
                     silence(&conn, &bindings)?;
                     conn.flush()?;
                 }
-                let Some((action, level)) = bindings.action(e.detail, mode(layer, &held)).map(|(a, l)| (a.clone(), l)) else { continue };
+                let mods = modifiers(&conn, root);
+                let Some((action, level)) = bindings.action(e.detail, mods, mode(layer, &held)).map(|(a, l)| (a.clone(), l)) else { continue };
                 match &action {
                     Action::Layer => {
                         taps.clear();
@@ -607,7 +670,6 @@ pub fn run() -> Result<()> {
                     }
                     &Action::Talk { sentence, buffer } => {
                         if held.is_none() {
-                            let mods = modifiers(&conn, root);
                             let sentence = sentence || mods.contains(KeyButMask::SHIFT);
                             let buffer = buffer || mods.contains(KeyButMask::CONTROL);
                             let defer = bindings.double_tap.is_some() && !sentence && !buffer;
@@ -746,7 +808,8 @@ pub fn run() -> Result<()> {
 /// Clears the bound keys' keysyms unless already clear. Our own change
 /// comes back as a MappingNotify, which then finds nothing to do.
 fn silence(conn: &impl Connection, bindings: &Bindings) -> Result<()> {
-    for &(key, _) in bindings.keys.iter().chain(&bindings.layer2).chain(&bindings.talking) {
+    for b in bindings.keys.iter().chain(&bindings.layer2).chain(&bindings.talking) {
+        let key = b.key;
         let map = conn.get_keyboard_mapping(key, 1)?.reply()?;
         if map.keysyms.iter().any(|&s| s != 0) {
             let none = vec![0; map.keysyms_per_keycode as usize];
@@ -896,30 +959,52 @@ mod tests {
     #[test]
     fn default_bindings_parse() {
         let keys = parse_bindings(DEFAULT_BINDINGS).unwrap();
-        assert!(keys.contains(&(197, Action::Talk { sentence: false, buffer: false })));
-        assert!(keys.contains(&(193, Action::Talk { sentence: true, buffer: false })));
-        assert!(keys.contains(&(199, Action::Nav(Nav::Window(1)))));
-        assert!(keys.contains(&(200, Action::Nav(Nav::Pane(1)))));
+        let plain = |key: u8, action: Action| Binding { key, mods: KeyButMask::default(), action };
+        assert!(keys.contains(&plain(197, Action::Talk { sentence: false, buffer: false })));
+        assert!(keys.contains(&plain(193, Action::Talk { sentence: true, buffer: false })));
+        assert!(keys.contains(&plain(199, Action::Nav(Nav::Window(1)))));
+        assert!(keys.contains(&plain(200, Action::Nav(Nav::Pane(1)))));
         assert!(parse_bindings(DEFAULT_LAYER2)
             .unwrap()
-            .contains(&(192, Action::Run(&["learn"]))));
+            .contains(&plain(192, Action::Run(&["learn"]))));
     }
 
     #[test]
     fn buffer_bindings_and_double_tap_parse() {
         let keys = parse_bindings(
-            "f17=talk-buffer f15=buffer-paste f14=buffer-pop f16=buffer-clear f18=buffer-restore",
+            "f19=talk alt+f19=buffer-paste f17=talk-buffer f15=buffer-paste f14=buffer-pop f16=buffer-clear f18=buffer-restore",
         )
         .unwrap();
-        assert!(keys.contains(&(195, Action::Talk { sentence: false, buffer: true })));
-        assert!(keys.contains(&(193, Action::Run(&["buffer", "paste"]))));
-        assert!(keys.contains(&(192, Action::Run(&["buffer", "pop"]))));
-        assert!(keys.contains(&(194, Action::Run(&["buffer", "clear"]))));
-        assert!(keys.contains(&(196, Action::Run(&["buffer", "restore"]))));
+        let plain = |key: u8, action: Action| Binding { key, mods: KeyButMask::default(), action };
+        assert!(keys.contains(&Binding { key: 197, mods: KeyButMask::MOD1, action: Action::Run(&["buffer", "paste"]) }));
+        assert!(keys.contains(&plain(195, Action::Talk { sentence: false, buffer: true })));
+        assert!(keys.contains(&plain(193, Action::Run(&["buffer", "paste"]))));
+        assert!(keys.contains(&plain(192, Action::Run(&["buffer", "pop"]))));
+        assert!(keys.contains(&plain(194, Action::Run(&["buffer", "clear"]))));
+        assert!(keys.contains(&plain(196, Action::Run(&["buffer", "restore"]))));
+
+        let b = Bindings {
+            path: None,
+            stamp: None,
+            keys,
+            layer2: Vec::new(),
+            talking: Vec::new(),
+            double_tap: None,
+            double_tap_window: Duration::from_millis(DEFAULT_DOUBLE_TAP_MS),
+            tap_hold_delay: Duration::from_millis(DEFAULT_TAP_HOLD_MS),
+        };
+        assert_eq!(
+            b.action(197, KeyButMask::MOD1 | KeyButMask::MOD2, Mode::Base),
+            Some((&Action::Run(&["buffer", "paste"]), Mode::Base))
+        );
+        assert_eq!(
+            b.action(197, KeyButMask::MOD2, Mode::Base),
+            Some((&Action::Talk { sentence: false, buffer: false }, Mode::Base))
+        );
 
         let talking = parse_bindings("f15=buffer-divert").unwrap();
-        assert!(talking.contains(&(193, Action::Run(&["divert"]))));
-        assert_eq!(talking[0].1.name(), "buffer-divert");
+        assert!(talking.contains(&plain(193, Action::Run(&["divert"]))));
+        assert_eq!(talking[0].action.name(), "buffer-divert");
 
         assert_eq!(parse_double_tap("").unwrap(), None);
         assert_eq!(parse_double_tap("key:Return").unwrap(), Some(Action::Key("Return".into())));
@@ -976,7 +1061,10 @@ mod tests {
         assert_eq!(keycode("f24"), Some(202));
         assert_eq!(keycode("f12"), None);
         assert_eq!(keycode("200"), Some(200));
-        assert_eq!(parse_bindings("f14=key:alt+BackSpace").unwrap(), vec![(192, Action::Key("alt+BackSpace".into()))]);
+        assert_eq!(
+            parse_bindings("f14=key:alt+BackSpace").unwrap(),
+            vec![Binding { key: 192, mods: KeyButMask::default(), action: Action::Key("alt+BackSpace".into()) }]
+        );
     }
 
     #[test]
@@ -991,11 +1079,12 @@ mod tests {
             double_tap_window: Duration::from_millis(DEFAULT_DOUBLE_TAP_MS),
             tap_hold_delay: Duration::from_millis(DEFAULT_TAP_HOLD_MS),
         };
-        assert_eq!(b.action(192, Mode::Layer), Some((&Action::Run(&["retry"]), Mode::Layer)));
-        assert_eq!(b.action(192, Mode::Base), Some((&Action::Key("alt+BackSpace".into()), Mode::Base)));
-        assert_eq!(b.action(195, Mode::Layer), Some((&Action::Talk { sentence: false, buffer: false }, Mode::Base)));
-        assert_eq!(b.action(196, Mode::Talking), Some((&Action::Edit, Mode::Talking)));
-        assert_eq!(b.action(196, Mode::Base), None);
+        let none = KeyButMask::default();
+        assert_eq!(b.action(192, none, Mode::Layer), Some((&Action::Run(&["retry"]), Mode::Layer)));
+        assert_eq!(b.action(192, none, Mode::Base), Some((&Action::Key("alt+BackSpace".into()), Mode::Base)));
+        assert_eq!(b.action(195, none, Mode::Layer), Some((&Action::Talk { sentence: false, buffer: false }, Mode::Base)));
+        assert_eq!(b.action(196, none, Mode::Talking), Some((&Action::Edit, Mode::Talking)));
+        assert_eq!(b.action(196, none, Mode::Base), None);
         let grid = b.grid(Mode::Layer, Some(191));
         assert_eq!(grid["cells"][0]["kind"], "layer");
         assert_eq!(grid["cells"][1]["label"], "re-paste");

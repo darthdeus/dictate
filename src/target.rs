@@ -14,10 +14,11 @@
 
 use anyhow::{bail, Context, Result};
 use std::collections::{HashMap, HashSet};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 const REPO_TERMS_FILE: &str = ".dictate-terms";
 const REPO_TERMS_MAX_DEPTH: usize = 8;
@@ -71,12 +72,11 @@ fn client_fields(window_pid: u32, fields: &str) -> Option<Vec<String>> {
     if clients.is_empty() {
         return None;
     }
-    let out = Command::new("tmux")
-        .args(["list-clients", "-F", &format!("#{{client_pid}}\t{fields}")])
-        .output()
-        .ok()?;
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
+    let out = run_stdout_timeout(
+        Command::new("tmux").args(["list-clients", "-F", &format!("#{{client_pid}}\t{fields}")]),
+        Duration::from_millis(500),
+    )?;
+    out.lines()
         .map(|l| l.split('\t').map(str::to_string).collect::<Vec<_>>())
         .find(|f| clients.iter().any(|c| c.to_string() == f[0]))
         .map(|f| f[1..].to_vec())
@@ -508,16 +508,58 @@ pub fn merge_terms(base: &str, extra: &[String]) -> String {
 const SCREEN_TERMS_MAX: usize = 100;
 const SCREEN_TERMS_MAX_BYTES: usize = 1000;
 
+/// Runs `cmd` and returns its stdout if it exits 0 within `timeout`.
+/// Prevents background CPU/IO starvation (e.g. a busy `tmux` server) from
+/// stalling key-release transcription for seconds.
+fn run_stdout_timeout(cmd: &mut Command, timeout: Duration) -> Option<String> {
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let bytes = reader.join().unwrap_or_default();
+                return status
+                    .success()
+                    .then(|| String::from_utf8_lossy(&bytes).into_owned());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    }
+}
+
 /// Names visible in tmux `pane`, most frequent first, after the directory and
 /// git branch of `dir`: what is being discussed is usually on screen.
 pub fn screen_terms(pane: &str, dir: Option<&Path>) -> Vec<String> {
-    let text = Command::new("tmux")
-        .args(["capture-pane", "-p", "-t", pane])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default();
+    let text = run_stdout_timeout(
+        Command::new("tmux").args(["capture-pane", "-p", "-t", pane]),
+        Duration::from_millis(200),
+    )
+    .unwrap_or_default();
     let mut names: Vec<String> = dir.map(place_names).unwrap_or_default();
     names.extend(names_in(&text));
     let mut seen = HashSet::new();
