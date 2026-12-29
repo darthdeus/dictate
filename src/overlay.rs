@@ -20,11 +20,18 @@ pub enum Phase {
     Error,
 }
 
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OverlayMessage {
     pub phase: Phase,
     pub label: String,
     pub text: String,
+    /// True while dictating into the multi-part buffer (distinct accent color).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub buffering: bool,
     /// Still-revisable tail after `text`, drawn dimmed (streaming preview).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tentative: String,
@@ -290,6 +297,7 @@ mod tests {
         let writer = JsonFileOverlay { state_path: dir.join("state.json") };
         let msg = OverlayMessage {
             phase: Phase::Recording, label: "Listening".into(), text: "hello".into(),
+            buffering: false,
             tentative: String::new(), engine: String::new(), stats: String::new(), raw: String::new(), audio: "/tmp/r.pcm".into(), channels: 1, channel: 0,
             duration: 300.0, expires: 1700000300.0,
         };

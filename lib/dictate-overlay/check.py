@@ -181,6 +181,46 @@ Gtk.main()
         update("processing", "Next one")
         assert len(wait_for(lambda: xd("search", "--onlyvisible", "--class", "dictate-osd")).split()) == 1
 
+        # Persistent BufferDock: shows while buffer.json is active, stays
+        # click-through and focus-safe, shifts below compact result cards, and
+        # hides when cleared.
+        buf_path = tmp/"buffer.json"
+        def update_buffer(active, chunks=(), hint="f15 paste · f14 undo"):
+            new = tmp/"new-buf.json"
+            new.write_text(json.dumps({
+                "active": active,
+                "count": len(chunks),
+                "text": "\n\n".join(chunks),
+                "chunks": list(chunks),
+                "hint": hint,
+                "ts": time.time(),
+            }))
+            new.replace(buf_path)
+
+        update("recording", "Dictating into buffer", 10, buffering=True, label="Buffering · part 1")
+        time.sleep(0.2)
+        assert xd("getwindowfocus") == wid, "Buffering panel stole focus"
+        update("success", "First paragraph.", 10, label="Buffered · 1 part", stats="total\t0.25\ts")
+        update_buffer(True, ["First paragraph.", "Second paragraph."])
+        dock = wait_for(lambda: xd("search", "--onlyvisible", "--name", "Dictation buffer"))
+        time.sleep(0.25)
+        assert xd("getwindowfocus") == wid, "BufferDock stole focus"
+        dock_geo = dict(line.split("=", 1) for line in xd("getwindowgeometry", "--shell", dock).splitlines())
+        card_geo = dict(line.split("=", 1) for line in xd("getwindowgeometry", "--shell", hud).splitlines())
+        assert int(dock_geo["Y"]) >= int(card_geo["Y"]) + int(card_geo["HEIGHT"]), (
+            f"BufferDock overlapped compact card: dock={dock_geo}, card={card_geo}"
+        )
+        # BufferDock stays click-through.
+        (tmp/"clicked").unlink(missing_ok=True)
+        xd("mousemove", int(dock_geo["X"]) + 40, int(dock_geo["Y"]) + 40, "click", 1)
+        wait_for(lambda: (tmp/"clicked").exists())
+        assert xd("getwindowfocus") == wid, "Clicking through BufferDock changed focus"
+        # Clearing hides BufferDock cleanly.
+        update_buffer(False)
+        wait_for(lambda: not xd("search", "--onlyvisible", "--name", "Dictation buffer"))
+        update("success", "Done", 0.1)
+        wait_for(hidden)
+
         spec = importlib.util.spec_from_file_location("overlay", source)
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)

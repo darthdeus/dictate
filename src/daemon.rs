@@ -465,6 +465,7 @@ type EditMarks = Mutex<VecDeque<(Instant, bool)>>;
 struct LiveSignals {
     edits: EditMarks,
     retarget: AtomicBool,
+    divert: AtomicBool,
     /// The configured microphone is not connected.
     mic_missing: AtomicBool,
 }
@@ -607,6 +608,13 @@ pub fn run(load_ctx: &dyn Fn() -> Result<Ctx>) -> Result<()> {
                 None => "idle".to_string(),
                 Some(r) => {
                     r.signals.retarget.store(true, Ordering::SeqCst);
+                    "ok".to_string()
+                }
+            },
+            "divert" => match &recording {
+                None => "idle".to_string(),
+                Some(r) => {
+                    r.signals.divert.store(true, Ordering::SeqCst);
                     "ok".to_string()
                 }
             },
@@ -985,6 +993,18 @@ fn listening_label(base: &str, target_label: Option<&str>) -> String {
     }
 }
 
+fn active_label(base: &str, target_label: Option<&str>, buffering: bool, buffer_part: usize) -> String {
+    if buffering {
+        if base == crate::audio::MIC_MISSING {
+            format!("Buffering \u{b7} part {buffer_part} \u{b7} {base}")
+        } else {
+            format!("Buffering \u{b7} part {buffer_part}")
+        }
+    } else {
+        listening_label(base, target_label)
+    }
+}
+
 fn capture(
     ctx: &Ctx,
     session: &mut Session,
@@ -1056,11 +1076,26 @@ fn process_capture(
     final_model: Option<Arc<FinalModel>>,
 ) -> Result<Captured> {
     let setup_started = Instant::now();
-    let mut target_label = read_target_label(&ctx.paths.rundir);
+    let mut buffering = crate::buffer::is_buffering(&ctx.paths.rundir);
+    let mut buffer_part = if buffering {
+        crate::buffer::load(&ctx.state_dir()).len() + 1
+    } else {
+        0
+    };
+    let mut target_label = if buffering {
+        None
+    } else {
+        read_target_label(&ctx.paths.rundir)
+    };
     let overlay = Publisher { ctx, level_path, stop };
     let mut mic_missing = signals.mic_missing.load(Ordering::SeqCst);
     let listening = |missing: bool| if missing { crate::audio::MIC_MISSING } else { "Listening" };
-    overlay.show_as(&listening_label(listening(mic_missing), target_label.as_deref()), "", "");
+    overlay.show_as(
+        &active_label(listening(mic_missing), target_label.as_deref(), buffering, buffer_part),
+        "",
+        "",
+        buffering,
+    );
 
     let live_stream = ctx.c("DICTATE_STREAM", "1") == "1";
     let (run, opts) = (RunOptions::default(), stream_options(right_context(ctx)));
@@ -1088,7 +1123,17 @@ fn process_capture(
         audio.extend_from_slice(&mono);
         let mut redraw = false;
         if signals.retarget.swap(false, Ordering::SeqCst) {
-            target_label = read_target_label(&ctx.paths.rundir);
+            target_label = if buffering {
+                None
+            } else {
+                read_target_label(&ctx.paths.rundir)
+            };
+            redraw = true;
+        }
+        if signals.divert.swap(false, Ordering::SeqCst) {
+            buffering = true;
+            target_label = None;
+            buffer_part = crate::buffer::load(&ctx.state_dir()).len() + 1;
             redraw = true;
         }
         if !mic_missing && signals.mic_missing.load(Ordering::SeqCst) {
@@ -1180,7 +1225,7 @@ fn process_capture(
                         }
                         None => String::new(),
                     };
-                    overlay.show_as("Edit instruction", &editor.text(), &fixes.apply(&said));
+                    overlay.show_as("Edit instruction", &editor.text(), &fixes.apply(&said), buffering);
                 }
                 None => {
                     let (live_committed, live_tentative) = match stream.as_ref() {
@@ -1195,11 +1240,11 @@ fn process_capture(
                     let label = if editor.pending() {
                         "Applying edit".to_string()
                     } else if preview_paused && live_stream {
-                        listening_label("Listening (catching up)", target_label.as_deref())
+                        active_label("Listening (catching up)", target_label.as_deref(), buffering, buffer_part)
                     } else {
-                        listening_label(listening(mic_missing), target_label.as_deref())
+                        active_label(listening(mic_missing), target_label.as_deref(), buffering, buffer_part)
                     };
-                    overlay.show_as(&label, &committed, &fixes.apply(&tentative));
+                    overlay.show_as(&label, &committed, &fixes.apply(&tentative), buffering);
                 }
             }
         }
@@ -1606,7 +1651,7 @@ struct Publisher<'a> {
 }
 
 impl Publisher<'_> {
-    fn show_as(&self, label: &str, committed: &str, tentative: &str) {
+    fn show_as(&self, label: &str, committed: &str, tentative: &str, buffering: bool) {
         if self.stop.get().is_some() {
             return;
         }
@@ -1615,6 +1660,7 @@ impl Publisher<'_> {
             phase: Phase::Recording,
             label: label.into(),
             text: committed.trim_start().to_string(),
+            buffering,
             engine: live_label(self.ctx),
             stats: String::new(),
             raw: String::new(),

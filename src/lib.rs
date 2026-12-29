@@ -8,6 +8,7 @@
 
 pub mod audio;
 pub mod boost;
+pub mod buffer;
 pub mod config;
 pub mod correct;
 pub mod daemon;

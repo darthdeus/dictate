@@ -12,20 +12,35 @@
 //! listener clears their keysyms (apps ignore a key with no symbol) and
 //! clears them again when the keymap is reloaded (`setxkbmap`). On a talk
 //! key, Shift held at press or release runs `dictate stop --sentence` (end
-//! the sentence, not the paragraph; see `target`); other modifiers are ignored.
+//! the sentence, not the paragraph; see `target`), and Ctrl held at press
+//! stages the dictation into the multi-part buffer (`start --buffer` /
+//! `stop --buffer`); other modifiers are ignored.
 //!
 //! `DICTATE_HOTKEYS` binds keys to actions, `key=action` separated by
 //! spaces. Keys are f13-f24 or X keycodes; actions:
-//!   talk, talk-sentence  hold to talk; then a new paragraph / sentence
-//!   cancel, retry      discard the recording / re-paste the last dictation
-//!   learn              capture corrections from the current CLI draft
-//!   window-prev, window-next  previous / next window of the focused tmux
-//!   pane-prev, pane-next      previous / next pane in that window
-//!   key:<chord>        send a chord with xdotool, e.g. key:alt+BackSpace
-//!   layer              hold for the DICTATE_HOTKEYS_LAYER2 bindings
-//!   edit               hold while dictating to say an edit instruction
+//!   talk, talk-sentence         hold to talk; then a new paragraph / sentence
+//!   talk-buffer, talk-buffer-sentence  hold to dictate a chunk into the staging buffer
+//!   buffer-paste, buffer-pop, buffer-clear, buffer-restore  manage the staging buffer
+//!   buffer-divert (or divert)   while dictating, divert this clip into the buffer
+//!   cancel, retry               discard the recording / re-paste the last dictation
+//!   learn                       capture corrections from the current CLI draft
+//!   retarget                    while dictating, re-lock paste target to focused window
+//!   window-prev, window-next    previous / next window of the focused tmux
+//!   pane-prev, pane-next        previous / next pane in that window
+//!   key:<chord>                 send a chord via XTest/xdotool, e.g. key:alt+BackSpace
+//!   layer                       hold for the DICTATE_HOTKEYS_LAYER2 bindings
+//!   edit                        hold while dictating to say an edit instruction
+//!
+//! `DICTATE_DOUBLE_TAP` optionally binds a quick double-tap of a plain `talk`
+//! key (e.g. `DICTATE_DOUBLE_TAP = "key:Return"`). When set, unmodified `talk`
+//! presses wait `DICTATE_TAP_HOLD_MS` (default 160 ms, covered by
+//! `DICTATE_PREROLL_MS`) before starting capture so quick taps neither flicker
+//! the overlay nor record `too-short` clips; two taps within
+//! `DICTATE_DOUBLE_TAP_MS` (default 350 ms) with no other keys in between fire
+//! the action.
+//!
 //! While a talk key is held, `DICTATE_HOTKEYS_TALKING` applies instead
-//! (chords: default f18=edit), and while the layer key is held,
+//! (chords: default f18=edit, f14=retarget), and while the layer key is held,
 //! `DICTATE_HOTKEYS_LAYER2`; keys bound in neither keep their layer 1
 //! binding. Outside layer 1 the overlay shows the pad's bindings.
 //! The config file is re-read at the next key press after it changes, so
@@ -35,9 +50,9 @@
 
 use anyhow::{bail, Context, Result};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 use x11rb::connection::{Connection, RequestConnection as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _, KeyEventFlags, XIEventMask};
@@ -49,10 +64,10 @@ use crate::target::Nav;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Action {
-    /// `start` on press, `stop` on release.
-    Talk { sentence: bool },
-    /// `dictate <arg>` on press.
-    Run(&'static str),
+    /// `start [--buffer]` on press, `stop [--buffer] [--sentence]` on release.
+    Talk { sentence: bool, buffer: bool },
+    /// `dictate <args...>` on press.
+    Run(&'static [&'static str]),
     /// Move in the focused terminal's tmux, in this process so a fast knob
     /// turn's steps stay in order.
     Nav(Nav),
@@ -70,9 +85,13 @@ impl Action {
     /// As written in `DICTATE_HOTKEYS`.
     fn name(&self) -> String {
         match self {
-            Action::Talk { sentence: false } => "talk".into(),
-            Action::Talk { sentence: true } => "talk-sentence".into(),
-            Action::Run(a) => a.to_string(),
+            Action::Talk { sentence: false, buffer: false } => "talk".into(),
+            Action::Talk { sentence: true, buffer: false } => "talk-sentence".into(),
+            Action::Talk { sentence: false, buffer: true } => "talk-buffer".into(),
+            Action::Talk { sentence: true, buffer: true } => "talk-buffer-sentence".into(),
+            Action::Run(["divert"]) => "buffer-divert".into(),
+            Action::Run(["buffer", sub]) => format!("buffer-{sub}"),
+            Action::Run(args) => args.join("-"),
             Action::Nav(Nav::Window(s)) => if *s > 0 { "window-next" } else { "window-prev" }.into(),
             Action::Nav(Nav::Pane(s)) => if *s > 0 { "pane-next" } else { "pane-prev" }.into(),
             Action::Key(chord) => format!("key:{chord}"),
@@ -84,11 +103,18 @@ impl Action {
     /// For the layer grid.
     fn label(&self) -> String {
         match self {
-            Action::Talk { sentence: false } => "talk ¶".into(),
-            Action::Talk { sentence: true } => "talk .".into(),
-            Action::Run("retry") => "re-paste".into(),
-            Action::Run("learn") => "✓ learn".into(),
-            Action::Run("retarget") => "⌖ retarget".into(),
+            Action::Talk { sentence: false, buffer: false } => "talk ¶".into(),
+            Action::Talk { sentence: true, buffer: false } => "talk .".into(),
+            Action::Talk { sentence: false, buffer: true } => "talk +buf".into(),
+            Action::Talk { sentence: true, buffer: true } => "talk . +buf".into(),
+            Action::Run(["retry"]) => "re-paste".into(),
+            Action::Run(["learn"]) => "✓ learn".into(),
+            Action::Run(["retarget"]) => "⌖ retarget".into(),
+            Action::Run(["divert"]) => "⇢ to buffer".into(),
+            Action::Run(["buffer", "paste"]) => "⇣ paste buf".into(),
+            Action::Run(["buffer", "pop"]) => "↶ undo buf".into(),
+            Action::Run(["buffer", "clear"]) => "✕ clear buf".into(),
+            Action::Run(["buffer", "restore"]) => "↺ restore buf".into(),
             Action::Nav(Nav::Window(s)) => if *s > 0 { "window →" } else { "← window" }.into(),
             Action::Nav(Nav::Pane(s)) => if *s > 0 { "pane →" } else { "← pane" }.into(),
             Action::Key(chord) => match chord.as_str() {
@@ -116,11 +142,13 @@ fn key_name(code: u32) -> String {
 }
 
 /// Caps Lock (keyd sends F19) and the action keys a macro pad maps onto.
-const DEFAULT_BINDINGS: &str =
+pub(crate) const DEFAULT_BINDINGS: &str =
     "f19=talk f17=talk f15=talk-sentence f16=cancel f13=layer f20=window-prev f21=window-next f22=pane-next";
-const DEFAULT_LAYER2: &str = "f14=learn f18=retry";
+pub(crate) const DEFAULT_LAYER2: &str = "f14=learn f18=retry";
 /// While a talk key is held: chords with it.
 const DEFAULT_TALKING: &str = "f18=edit f14=retarget";
+const DEFAULT_DOUBLE_TAP_MS: u64 = 350;
+const DEFAULT_TAP_HOLD_MS: u64 = 160;
 
 /// Which bindings are in effect: layer 1, the layer key held, or a talk key
 /// held (`DICTATE_HOTKEYS_TALKING`). The layer key wins over talking.
@@ -140,46 +168,82 @@ fn keycode(name: &str) -> Option<u8> {
     name.parse().ok()
 }
 
+fn parse_action(action: &str) -> Result<Action> {
+    let action = match action {
+        "talk" => Action::Talk { sentence: false, buffer: false },
+        "talk-sentence" | "talk-space" => Action::Talk { sentence: true, buffer: false },
+        "talk-buffer" => Action::Talk { sentence: false, buffer: true },
+        "talk-buffer-sentence" => Action::Talk { sentence: true, buffer: true },
+        "cancel" => Action::Run(&["cancel"]),
+        "retry" => Action::Run(&["retry"]),
+        "learn" => Action::Run(&["learn"]),
+        "retarget" => Action::Run(&["retarget"]),
+        "divert" | "buffer-divert" => Action::Run(&["divert"]),
+        "buffer-paste" => Action::Run(&["buffer", "paste"]),
+        "buffer-pop" => Action::Run(&["buffer", "pop"]),
+        "buffer-clear" => Action::Run(&["buffer", "clear"]),
+        "buffer-restore" => Action::Run(&["buffer", "restore"]),
+        "window-prev" => Action::Nav(Nav::Window(-1)),
+        "window-next" => Action::Nav(Nav::Window(1)),
+        "pane-prev" => Action::Nav(Nav::Pane(-1)),
+        "pane-next" => Action::Nav(Nav::Pane(1)),
+        "layer" => Action::Layer,
+        "edit" => Action::Edit,
+        a => match a.strip_prefix("key:") {
+            Some(chord) if !chord.is_empty() => Action::Key(chord.to_string()),
+            _ => bail!("{a:?}: unknown action"),
+        },
+    };
+    Ok(action)
+}
+
+fn parse_double_tap(spec: &str) -> Result<Option<Action>> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let action = parse_action(trimmed)?;
+    match action {
+        Action::Key(_) | Action::Run(_) | Action::Nav(_) => Ok(Some(action)),
+        _ => bail!("{trimmed:?}: DICTATE_DOUBLE_TAP must be an instant action (e.g. key:Return)"),
+    }
+}
+
 fn parse_bindings(s: &str) -> Result<Vec<(u8, Action)>> {
     s.split_whitespace()
         .map(|b| {
             let (key, action) = b.split_once('=').with_context(|| format!("{b:?}: expected key=action"))?;
             let code = keycode(key).with_context(|| format!("{key:?}: expected f13-f24 or a keycode"))?;
-            let action = match action {
-                "talk" => Action::Talk { sentence: false },
-                "talk-sentence" | "talk-space" => Action::Talk { sentence: true },
-                "cancel" => Action::Run("cancel"),
-                "retry" => Action::Run("retry"),
-                "learn" => Action::Run("learn"),
-                "retarget" => Action::Run("retarget"),
-                "window-prev" => Action::Nav(Nav::Window(-1)),
-                "window-next" => Action::Nav(Nav::Window(1)),
-                "pane-prev" => Action::Nav(Nav::Pane(-1)),
-                "pane-next" => Action::Nav(Nav::Pane(1)),
-                "layer" => Action::Layer,
-                "edit" => Action::Edit,
-                a => match a.strip_prefix("key:") {
-                    Some(chord) if !chord.is_empty() => Action::Key(chord.to_string()),
-                    _ => bail!("{a:?}: unknown action"),
-                },
-            };
-            Ok((code, action))
+            Ok((code, parse_action(action)?))
         })
         .collect()
 }
 
 /// The bindings and the config file they came from, reloaded when it changes.
+#[derive(Clone)]
 struct Bindings {
     path: Option<PathBuf>,
     stamp: Option<SystemTime>,
     keys: Vec<(u8, Action)>,
     layer2: Vec<(u8, Action)>,
     talking: Vec<(u8, Action)>,
+    double_tap: Option<Action>,
+    double_tap_window: Duration,
+    tap_hold_delay: Duration,
 }
 
 impl Bindings {
     fn load() -> Self {
-        let mut b = Bindings { path: config::config_path(&Env::from_process()), stamp: None, keys: Vec::new(), layer2: Vec::new(), talking: Vec::new() };
+        let mut b = Bindings {
+            path: config::config_path(&Env::from_process()),
+            stamp: None,
+            keys: Vec::new(),
+            layer2: Vec::new(),
+            talking: Vec::new(),
+            double_tap: None,
+            double_tap_window: Duration::from_millis(DEFAULT_DOUBLE_TAP_MS),
+            tap_hold_delay: Duration::from_millis(DEFAULT_TAP_HOLD_MS),
+        };
         b.reload();
         b
     }
@@ -203,15 +267,38 @@ impl Bindings {
         let spec1 = spec("DICTATE_HOTKEYS", DEFAULT_BINDINGS);
         let spec2 = spec("DICTATE_HOTKEYS_LAYER2", DEFAULT_LAYER2);
         let spec3 = spec("DICTATE_HOTKEYS_TALKING", DEFAULT_TALKING);
+        let dt_spec = spec("DICTATE_DOUBLE_TAP", "");
+        let dt_ms = spec("DICTATE_DOUBLE_TAP_MS", &DEFAULT_DOUBLE_TAP_MS.to_string())
+            .parse::<u64>()
+            .unwrap_or(DEFAULT_DOUBLE_TAP_MS)
+            .clamp(100, 1500);
+        let hold_ms = spec("DICTATE_TAP_HOLD_MS", &DEFAULT_TAP_HOLD_MS.to_string())
+            .parse::<u64>()
+            .unwrap_or(DEFAULT_TAP_HOLD_MS)
+            .clamp(40, 450);
         let parsed = parse_bindings(&spec1).and_then(|k| {
-            Ok((k, parse_bindings(&spec2).context("layer 2")?, parse_bindings(&spec3).context("talking")?))
+            Ok((
+                k,
+                parse_bindings(&spec2).context("layer 2")?,
+                parse_bindings(&spec3).context("talking")?,
+                parse_double_tap(&dt_spec).context("double-tap")?,
+            ))
         });
         match parsed {
-            Ok((keys, layer2, talking)) => {
-                eprintln!("dictate hotkey: {spec1} | layer 2: {spec2} | talking: {spec3}");
+            Ok((keys, layer2, talking, double_tap)) => {
+                eprintln!(
+                    "dictate hotkey: {spec1} | layer 2: {spec2} | talking: {spec3}{}",
+                    double_tap
+                        .as_ref()
+                        .map(|a| format!(" | double-tap: {} ({hold_ms}ms/{dt_ms}ms)", a.name()))
+                        .unwrap_or_default()
+                );
                 self.keys = keys;
                 self.layer2 = layer2;
                 self.talking = talking;
+                self.double_tap = double_tap;
+                self.double_tap_window = Duration::from_millis(dt_ms);
+                self.tap_hold_delay = Duration::from_millis(hold_ms);
                 true
             }
             Err(e) => {
@@ -261,6 +348,182 @@ impl Bindings {
     }
 }
 
+/// Synchronizes deferred `start` (when `DICTATE_DOUBLE_TAP` is configured)
+/// between the hold timer thread and key-release handling on the X11 loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeferredState {
+    Pending,
+    Starting,
+    Started,
+    CancelledAsTap,
+}
+
+struct DeferredStart {
+    state: Mutex<DeferredState>,
+    cond: Condvar,
+}
+
+impl DeferredStart {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(DeferredState::Pending),
+            cond: Condvar::new(),
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        *self.state.lock().unwrap() == DeferredState::Pending
+    }
+
+    /// Waits up to `delay`. Returns `true` if the hold threshold elapsed and
+    /// this thread now owns starting capture (`Starting`), or `false` if the
+    /// key was released early as a tap.
+    fn wait_to_start(&self, delay: Duration) -> bool {
+        let guard = self.state.lock().unwrap();
+        let (mut g, _) = self
+            .cond
+            .wait_timeout_while(guard, delay, |s| *s == DeferredState::Pending)
+            .unwrap();
+        if *g == DeferredState::Pending {
+            *g = DeferredState::Starting;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn mark_started(&self) {
+        let mut guard = self.state.lock().unwrap();
+        *guard = DeferredState::Started;
+        self.cond.notify_all();
+    }
+
+    /// Called on key release. Returns `true` if the press was cancelled before
+    /// starting (a quick tap), or `false` if capture has already begun.
+    fn release(&self) -> bool {
+        let mut guard = self.state.lock().unwrap();
+        if *guard == DeferredState::Pending {
+            *guard = DeferredState::CancelledAsTap;
+            self.cond.notify_all();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Blocks (on a worker thread) until `dictate start` has finished so
+    /// `dictate stop` never races ahead of it.
+    fn wait_started(&self) {
+        let guard = self.state.lock().unwrap();
+        drop(
+            self.cond
+                .wait_while(guard, |s| *s == DeferredState::Starting)
+                .unwrap(),
+        );
+    }
+}
+
+/// Pure double-tap detector: triggers only when the same key is tapped twice
+/// within `window` with no other key pressed in between.
+#[derive(Default)]
+struct TapTracker {
+    last: Option<(u32, Instant)>,
+}
+
+impl TapTracker {
+    fn record_tap(&mut self, key: u32, now: Instant, window: Duration) -> bool {
+        let matched = self
+            .last
+            .is_some_and(|(k, at)| k == key && now.saturating_duration_since(at) <= window);
+        if matched {
+            self.last = None;
+            true
+        } else {
+            self.last = Some((key, now));
+            false
+        }
+    }
+
+    fn interrupt(&mut self, key: u32) {
+        if self.last.is_some_and(|(k, _)| k != key) {
+            self.last = None;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.last = None;
+    }
+}
+
+struct HeldTalk {
+    key: u32,
+    sentence: bool,
+    buffer: bool,
+    since: Instant,
+    name: String,
+    deferred: Option<Arc<DeferredStart>>,
+}
+
+/// Thread-safe writer for `layer.json` so a deferred hold timer can reveal
+/// the `WHILE DICTATING` grid without ever racing past a key release.
+struct GridWriter {
+    path: Option<PathBuf>,
+    shown: Mutex<Mode>,
+}
+
+impl GridWriter {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            path,
+            shown: Mutex::new(Mode::Base),
+        }
+    }
+
+    fn sync(&self, bindings: &Bindings, mode: Mode, held: Option<u32>) {
+        let mut shown = self.shown.lock().unwrap();
+        if mode == *shown {
+            return;
+        }
+        *shown = mode;
+        self.write_locked(bindings, mode, held);
+    }
+
+    /// Called from the deferred hold timer once capture starts: only reveals
+    /// `Mode::Talking` if the key is still held and layer 2 isn't active.
+    fn show_talking_if_held(&self, bindings: &Bindings, key: u32, released: &AtomicBool) {
+        let mut shown = self.shown.lock().unwrap();
+        if released.load(Ordering::SeqCst) || *shown == Mode::Layer {
+            return;
+        }
+        if *shown != Mode::Talking {
+            *shown = Mode::Talking;
+            self.write_locked(bindings, Mode::Talking, Some(key));
+        }
+    }
+
+    fn write_locked(&self, bindings: &Bindings, mode: Mode, held: Option<u32>) {
+        let active = mode != Mode::Base;
+        let Some(path) = &self.path else { return };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, bindings.grid(mode, held).to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+        if active {
+            let cfg = config::load().unwrap_or_default();
+            let _ = Command::new(crate::pipeline::renderer_binary())
+                .envs(cfg.osd_vars())
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map(|mut c| std::thread::spawn(move || c.wait()));
+        }
+    }
+}
+
 pub fn run() -> Result<()> {
     let (conn, screen) = x11rb::connect(None).context("X display unavailable")?;
     let root = conn.setup().roots[screen].root;
@@ -275,26 +538,9 @@ pub fn run() -> Result<()> {
     }])?;
     let mut bindings = Bindings::load();
     let paths = config::load().ok().and_then(|c| crate::paths::Paths::resolve(&c.as_env(&Env::from_process())).ok());
-    let grid_path = paths.as_ref().map(|p| crate::pipeline::overlay_state_path(&p.rundir).with_file_name("layer.json"));
-    let show_grid = |b: &Bindings, mode: Mode, held: Option<u32>| {
-        let active = mode != Mode::Base;
-        let Some(path) = &grid_path else { return };
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        // Atomic like state.json: the renderer never reads half a file.
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, b.grid(mode, held).to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
-        if active {
-            // Idle, the renderer has quit; its lock makes a second one exit.
-            let cfg = config::load().unwrap_or_default();
-            let _ = Command::new(crate::pipeline::renderer_binary()).envs(cfg.osd_vars())
-                .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
-                .map(|mut c| std::thread::spawn(move || c.wait()));
-        }
-    };
+    let grid = Arc::new(GridWriter::new(
+        paths.as_ref().map(|p| crate::pipeline::overlay_state_path(&p.rundir).with_file_name("layer.json")),
+    ));
     silence(&conn, &bindings)?;
     conn.flush()?;
 
@@ -315,24 +561,32 @@ pub fn run() -> Result<()> {
             held,
         });
     };
-    // The talk key being held: whether its stop ends the sentence, since
-    // when, and its binding.
-    let mut held: Option<(u32, bool, Instant, String)> = None;
-    // Set on its release, which ends the watch on its recording.
+    let run_instant = |action: &Action| match action {
+        Action::Run(args) => spawn(&exe, args),
+        &Action::Nav(nav) => {
+            if let Some(pid) = active_window(&conn, root).and_then(|w| window_pid(&conn, w)) {
+                crate::target::navigate(pid, nav);
+            }
+        }
+        Action::Key(chord) => send_key_chord(chord.clone()),
+        Action::Talk { .. } | Action::Layer | Action::Edit => {}
+    };
+    let mut held: Option<HeldTalk> = None;
     let mut released = Arc::new(AtomicBool::new(true));
-    // The layer key being held, and the edit key.
     let mut layer: Option<u32> = None;
     let mut editing: Option<u32> = None;
+    let mut taps = TapTracker::default();
     let daemon = |req: &str| paths.as_ref().and_then(|p| crate::daemon::request(p, req));
-    let mut shown = Mode::Base;
     loop {
-        let mode = |layer: Option<u32>, held: &Option<(u32, bool, Instant, String)>| match (layer, held) {
+        let mode = |layer: Option<u32>, held: &Option<HeldTalk>| match (layer, held) {
             (Some(_), _) => Mode::Layer,
-            (None, Some(_)) => Mode::Talking,
-            (None, None) => Mode::Base,
+            (None, Some(h)) if !h.deferred.as_ref().is_some_and(|d| d.is_pending()) => Mode::Talking,
+            _ => Mode::Base,
         };
         match conn.wait_for_event().context("X connection lost")? {
             Event::XinputRawKeyPress(e) if !e.flags.contains(KeyEventFlags::KEY_REPEAT) => {
+                // Any other key pressed breaks a pending double-tap sequence.
+                taps.interrupt(e.detail);
                 // Every key press on the desktop arrives here, so an edited
                 // config applies from the next one.
                 if bindings.reload_if_changed() {
@@ -341,31 +595,79 @@ pub fn run() -> Result<()> {
                 }
                 let Some((action, level)) = bindings.action(e.detail, mode(layer, &held)).map(|(a, l)| (a.clone(), l)) else { continue };
                 match &action {
-                    Action::Layer => layer = Some(e.detail),
+                    Action::Layer => {
+                        taps.clear();
+                        layer = Some(e.detail);
+                    }
                     Action::Edit => {
+                        taps.clear();
                         if editing.is_none() && daemon("edit-start").as_deref() == Some("ok") {
                             editing = Some(e.detail);
                         }
                     }
-                    &Action::Talk { sentence } => {
+                    &Action::Talk { sentence, buffer } => {
                         if held.is_none() {
-                            let sentence = sentence || shift_held(&conn, root);
-                            held = Some((e.detail, sentence, Instant::now(), action.name()));
-                            spawn(&exe, &["start"]);
+                            let mods = modifiers(&conn, root);
+                            let sentence = sentence || mods.contains(KeyButMask::SHIFT);
+                            let buffer = buffer || mods.contains(KeyButMask::CONTROL);
+                            let defer = bindings.double_tap.is_some() && !sentence && !buffer;
                             released = Arc::new(AtomicBool::new(false));
-                            if let Some(p) = paths.clone() {
-                                watch_recording(p, released.clone());
+                            if defer {
+                                let deferred = Arc::new(DeferredStart::new());
+                                let d = Arc::clone(&deferred);
+                                let exe_c = exe.clone();
+                                let paths_c = paths.clone();
+                                let rel_c = Arc::clone(&released);
+                                let grid_c = Arc::clone(&grid);
+                                let bindings_c = bindings.clone();
+                                let delay = bindings.tap_hold_delay;
+                                let key = e.detail;
+                                std::thread::spawn(move || {
+                                    if !d.wait_to_start(delay) {
+                                        return;
+                                    }
+                                    run_blocking(&exe_c, &["start"]);
+                                    d.mark_started();
+                                    grid_c.show_talking_if_held(&bindings_c, key, &rel_c);
+                                    if let Some(p) = paths_c {
+                                        watch_recording(p, rel_c);
+                                    }
+                                });
+                                held = Some(HeldTalk {
+                                    key: e.detail,
+                                    sentence,
+                                    buffer,
+                                    since: Instant::now(),
+                                    name: action.name(),
+                                    deferred: Some(deferred),
+                                });
+                            } else {
+                                taps.clear();
+                                let start_args: &[&str] = if buffer { &["start", "--buffer"] } else { &["start"] };
+                                spawn(&exe, start_args);
+                                if let Some(p) = paths.clone() {
+                                    watch_recording(p, released.clone());
+                                }
+                                held = Some(HeldTalk {
+                                    key: e.detail,
+                                    sentence,
+                                    buffer,
+                                    since: Instant::now(),
+                                    name: if buffer && !action.name().contains("buffer") {
+                                        "talk-buffer".into()
+                                    } else {
+                                        action.name()
+                                    },
+                                    deferred: None,
+                                });
                             }
                         }
                         // Logged on release, with the time held.
                     }
-                    Action::Run(arg) => spawn(&exe, &[arg]),
-                    &Action::Nav(nav) => {
-                        if let Some(pid) = active_window(&conn, root).and_then(|w| window_pid(&conn, w)) {
-                            crate::target::navigate(pid, nav);
-                        }
+                    Action::Run(_) | Action::Nav(_) | Action::Key(_) => {
+                        taps.clear();
+                        run_instant(&action);
                     }
-                    Action::Key(chord) => send_key_chord(chord.clone()),
                 }
                 if !matches!(action, Action::Talk { .. }) {
                     log(e.detail, action.name(), level as u8, None);
@@ -379,16 +681,54 @@ pub fn run() -> Result<()> {
                     editing = None;
                     daemon("edit-end");
                 }
-                if let Some((key, sentence, since, name)) = held.take_if(|h| h.0 == e.detail) {
+                if let Some(h) = held.take_if(|h| h.key == e.detail) {
                     released.store(true, Ordering::SeqCst);
-                    let sentence = sentence || shift_held(&conn, root);
-                    if sentence {
-                        spawn(&exe, &["stop", "--sentence"]);
+                    if let Some(deferred) = h.deferred {
+                        if deferred.release() {
+                            // Released before tap_hold_delay: treat as a quick tap.
+                            if taps.record_tap(h.key, Instant::now(), bindings.double_tap_window) {
+                                if let Some(dt_action) = bindings.double_tap.clone() {
+                                    run_instant(&dt_action);
+                                    log(h.key, format!("double-tap:{}", dt_action.name()), Mode::Base as u8, None);
+                                }
+                            }
+                        } else {
+                            taps.clear();
+                            let sentence = h.sentence || modifiers(&conn, root).contains(KeyButMask::SHIFT);
+                            let exe_c = exe.clone();
+                            let stop_args: Vec<&'static str> = if sentence {
+                                vec!["stop", "--sentence"]
+                            } else {
+                                vec!["stop"]
+                            };
+                            std::thread::spawn(move || {
+                                deferred.wait_started();
+                                run_blocking(&exe_c, &stop_args);
+                            });
+                            let name = if sentence && h.name == "talk" {
+                                "talk-sentence".into()
+                            } else {
+                                h.name
+                            };
+                            log(h.key, name, Mode::Base as u8, Some(h.since.elapsed().as_secs_f64()));
+                        }
                     } else {
-                        spawn(&exe, &["stop"]);
+                        let sentence = h.sentence || modifiers(&conn, root).contains(KeyButMask::SHIFT);
+                        let stop_args: &[&str] = match (h.buffer, sentence) {
+                            (true, true) => &["stop", "--buffer", "--sentence"],
+                            (true, false) => &["stop", "--buffer"],
+                            (false, true) => &["stop", "--sentence"],
+                            (false, false) => &["stop"],
+                        };
+                        spawn(&exe, stop_args);
+                        let name = match (h.buffer, sentence) {
+                            (true, true) => "talk-buffer-sentence".into(),
+                            (true, false) => "talk-buffer".into(),
+                            (false, true) if h.name == "talk" => "talk-sentence".into(),
+                            _ => h.name,
+                        };
+                        log(h.key, name, Mode::Base as u8, Some(h.since.elapsed().as_secs_f64()));
                     }
-                    let name = if sentence && name == "talk" { "talk-sentence".into() } else { name };
-                    log(key, name, Mode::Base as u8, Some(since.elapsed().as_secs_f64()));
                 }
             }
             Event::MappingNotify(e) if e.request == Mapping::KEYBOARD => {
@@ -398,11 +738,8 @@ pub fn run() -> Result<()> {
             _ => {}
         }
         let now = mode(layer, &held);
-        if now != shown {
-            shown = now;
-            let marked = if now == Mode::Layer { layer } else { held.as_ref().map(|h| h.0) };
-            show_grid(&bindings, now, marked);
-        }
+        let marked = if now == Mode::Layer { layer } else { held.as_ref().map(|h| h.key) };
+        grid.sync(&bindings, now, marked);
     }
 }
 
@@ -444,11 +781,12 @@ fn window_class(conn: &impl Connection, win: Window) -> String {
 }
 
 /// Raw events carry no modifier state; the pointer query does.
-fn shift_held(conn: &impl Connection, root: Window) -> bool {
+fn modifiers(conn: &impl Connection, root: Window) -> KeyButMask {
     conn.query_pointer(root)
         .ok()
         .and_then(|c| c.reply().ok())
-        .is_some_and(|r| r.mask.contains(KeyButMask::SHIFT))
+        .map(|r| r.mask)
+        .unwrap_or_default()
 }
 
 /// Sends a key chord via XTest on a worker thread so the XInput2 loop never
@@ -471,22 +809,37 @@ fn send_key_chord(chord: String) {
     });
 }
 
+/// Runs `exe <args>` synchronously on the calling worker thread, alerting on
+/// unexpected crashes just like `spawn`.
+fn run_blocking(exe: &std::path::Path, args: &[&str]) {
+    let cmd = args.join(" ");
+    let child = Command::new(crate::paths::runnable(exe))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn();
+    let failure = match child.and_then(|mut c| c.wait()) {
+        Ok(status) => unreported(status).then(|| status.to_string()),
+        Err(e) => Some(e.to_string()),
+    };
+    if let Some(why) = failure {
+        eprintln!("dictate hotkey: {cmd}: {why}");
+        crate::pipeline::alert_from_env(
+            &format!("dictate: could not run dictate {cmd}"),
+            &format!("{why} — run: dictate doctor"),
+        );
+    }
+}
+
 /// Runs `exe <args>` like a hotkey daemon would, reaped off-thread so the
 /// event loop never waits on a slow stop. A press that cannot run must not
 /// look like a recording, so that failure goes on screen.
 fn spawn(exe: &std::path::Path, args: &[&str]) {
-    let cmd = args.join(" ");
-    let child = Command::new(crate::paths::runnable(exe)).args(args)
-        .stdin(Stdio::null()).stdout(Stdio::null()).spawn();
+    let exe = exe.to_path_buf();
+    let args: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
     std::thread::spawn(move || {
-        let failure = match child.and_then(|mut c| c.wait()) {
-            Ok(status) => unreported(status).then(|| status.to_string()),
-            Err(e) => Some(e.to_string()),
-        };
-        if let Some(why) = failure {
-            eprintln!("dictate hotkey: {cmd}: {why}");
-            crate::pipeline::alert_from_env(&format!("dictate: could not run dictate {cmd}"), &format!("{why} — run: dictate doctor"));
-        }
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run_blocking(&exe, &refs);
     });
 }
 
@@ -543,13 +896,78 @@ mod tests {
     #[test]
     fn default_bindings_parse() {
         let keys = parse_bindings(DEFAULT_BINDINGS).unwrap();
-        assert!(keys.contains(&(197, Action::Talk { sentence: false })));
-        assert!(keys.contains(&(193, Action::Talk { sentence: true })));
+        assert!(keys.contains(&(197, Action::Talk { sentence: false, buffer: false })));
+        assert!(keys.contains(&(193, Action::Talk { sentence: true, buffer: false })));
         assert!(keys.contains(&(199, Action::Nav(Nav::Window(1)))));
         assert!(keys.contains(&(200, Action::Nav(Nav::Pane(1)))));
         assert!(parse_bindings(DEFAULT_LAYER2)
             .unwrap()
-            .contains(&(192, Action::Run("learn"))));
+            .contains(&(192, Action::Run(&["learn"]))));
+    }
+
+    #[test]
+    fn buffer_bindings_and_double_tap_parse() {
+        let keys = parse_bindings(
+            "f17=talk-buffer f15=buffer-paste f14=buffer-pop f16=buffer-clear f18=buffer-restore",
+        )
+        .unwrap();
+        assert!(keys.contains(&(195, Action::Talk { sentence: false, buffer: true })));
+        assert!(keys.contains(&(193, Action::Run(&["buffer", "paste"]))));
+        assert!(keys.contains(&(192, Action::Run(&["buffer", "pop"]))));
+        assert!(keys.contains(&(194, Action::Run(&["buffer", "clear"]))));
+        assert!(keys.contains(&(196, Action::Run(&["buffer", "restore"]))));
+
+        let talking = parse_bindings("f15=buffer-divert").unwrap();
+        assert!(talking.contains(&(193, Action::Run(&["divert"]))));
+        assert_eq!(talking[0].1.name(), "buffer-divert");
+
+        assert_eq!(parse_double_tap("").unwrap(), None);
+        assert_eq!(parse_double_tap("key:Return").unwrap(), Some(Action::Key("Return".into())));
+        assert!(parse_double_tap("talk").is_err());
+        assert!(parse_double_tap("layer").is_err());
+    }
+
+    #[test]
+    fn tap_tracker_requires_consecutive_taps_within_window() {
+        let mut taps = TapTracker::default();
+        let t0 = Instant::now();
+        let win = Duration::from_millis(350);
+
+        assert!(!taps.record_tap(197, t0, win));
+        assert!(taps.record_tap(197, t0 + Duration::from_millis(180), win));
+        // Third quick tap starts a fresh sequence instead of double-firing.
+        assert!(!taps.record_tap(197, t0 + Duration::from_millis(260), win));
+
+        // Intervening key cancels the pending tap.
+        taps.interrupt(38);
+        assert!(!taps.record_tap(197, t0 + Duration::from_millis(320), win));
+
+        // Expired window does not trigger.
+        assert!(!taps.record_tap(197, t0 + Duration::from_millis(900), win));
+    }
+
+    #[test]
+    fn deferred_start_distinguishes_quick_tap_from_hold() {
+        // Quick tap: release before delay cancels start immediately.
+        let d = Arc::new(DeferredStart::new());
+        let d2 = Arc::clone(&d);
+        let h = std::thread::spawn(move || d2.wait_to_start(Duration::from_secs(5)));
+        std::thread::sleep(Duration::from_millis(10));
+        assert!(d.release(), "release before delay should classify as tap");
+        assert!(!h.join().unwrap(), "timer should not start capture after tap release");
+
+        // Real hold: timer commits, release waits for mark_started.
+        let d = Arc::new(DeferredStart::new());
+        let d2 = Arc::clone(&d);
+        let h = std::thread::spawn(move || {
+            assert!(d2.wait_to_start(Duration::from_millis(15)));
+            std::thread::sleep(Duration::from_millis(25));
+            d2.mark_started();
+        });
+        std::thread::sleep(Duration::from_millis(25));
+        assert!(!d.release(), "release after delay should see capture started");
+        d.wait_started();
+        h.join().unwrap();
     }
 
     #[test]
@@ -569,10 +987,13 @@ mod tests {
             keys: parse_bindings("f13=layer f17=talk f14=key:alt+BackSpace").unwrap(),
             layer2: parse_bindings("f14=retry").unwrap(),
             talking: parse_bindings("f18=edit").unwrap(),
+            double_tap: None,
+            double_tap_window: Duration::from_millis(DEFAULT_DOUBLE_TAP_MS),
+            tap_hold_delay: Duration::from_millis(DEFAULT_TAP_HOLD_MS),
         };
-        assert_eq!(b.action(192, Mode::Layer), Some((&Action::Run("retry"), Mode::Layer)));
+        assert_eq!(b.action(192, Mode::Layer), Some((&Action::Run(&["retry"]), Mode::Layer)));
         assert_eq!(b.action(192, Mode::Base), Some((&Action::Key("alt+BackSpace".into()), Mode::Base)));
-        assert_eq!(b.action(195, Mode::Layer), Some((&Action::Talk { sentence: false }, Mode::Base)));
+        assert_eq!(b.action(195, Mode::Layer), Some((&Action::Talk { sentence: false, buffer: false }, Mode::Base)));
         assert_eq!(b.action(196, Mode::Talking), Some((&Action::Edit, Mode::Talking)));
         assert_eq!(b.action(196, Mode::Base), None);
         let grid = b.grid(Mode::Layer, Some(191));

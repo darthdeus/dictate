@@ -113,10 +113,12 @@ Set `DICTATE_CONFIG=/path/to/config.toml` to use another profile. Set
 ## Usage
 
 ```sh
-dictate start       # begin capture
-dictate stop        # transcribe and deliver
+dictate start [--buffer]   # begin capture (or stage into the multi-part buffer)
+dictate stop [--buffer]    # transcribe and deliver (or append to the buffer)
 dictate toggle      # start or stop
 dictate cancel      # discard the recording in progress
+dictate divert      # divert the active recording into the multi-part buffer
+dictate buffer paste|pop|clear|show|restore  # flush or manage staged chunks
 dictate daemon      # resident streaming engine (live preview, pause pass)
 dictate serve       # resident whisper server
 dictate hotkey      # X11 push-to-talk on F19 without a key grab
@@ -139,13 +141,24 @@ a grabbed key is held X sends the focused window a grab FocusOut, which
 terminals such as Alacritty draw as unfocused for the whole dictation.
 `dictate hotkey` reads XInput2 raw key events instead (no grab), clears the
 key's keysyms so apps ignore it, and runs `start`/`stop` on press/release.
-Run it as part of the X session, e.g. a systemd user service. Shift held on
-the key runs `stop --sentence` (see below). `DICTATE_HOTKEYS` binds more keys,
-e.g. a macro pad mapped onto F13-F24 with keyd: `talk`, `talk-sentence`,
-`cancel` (discard the recording in progress), `learn` (capture draft corrections), `retry` (re-paste the last
-dictation), `window-prev`/`window-next` and `pane-prev`/`pane-next` (move in
-the focused terminal's tmux) and `key:<chord>` (send a chord, e.g. `key:alt+BackSpace`). The
-listener re-reads the config file when it changes, so no restart is needed.
+Run it as part of the X session, e.g. a systemd user service. Shift held on the key runs `stop --sentence` (see below), and Ctrl held at
+press stages the clip into the multi-part buffer (`start --buffer` /
+`stop --buffer`). `DICTATE_HOTKEYS` binds more keys, e.g. a macro pad mapped
+onto F13-F24 with keyd: `talk`, `talk-sentence`, `talk-buffer`,
+`buffer-paste`, `buffer-pop`, `buffer-clear`, `buffer-restore`, `buffer-divert`
+(in `DICTATE_HOTKEYS_TALKING`), `cancel` (discard the recording in progress),
+`learn` (capture draft corrections), `retry` (re-paste the last dictation),
+`window-prev`/`window-next` and `pane-prev`/`pane-next` (move in the focused
+terminal's tmux) and `key:<chord>` (send a chord, e.g. `key:alt+BackSpace`).
+Setting `DICTATE_DOUBLE_TAP` (e.g. `key:Return`) fires that action on a quick
+double-tap of a plain `talk` key (`DICTATE_TAP_HOLD_MS`, default `160` ms,
+covered by `DICTATE_PREROLL_MS`, and `DICTATE_DOUBLE_TAP_MS`, default `350` ms).
+While chunks are staged in the buffer, a persistent click-through dock at the
+top-right shows them until `buffer-paste` flushes them as separate paragraphs
+(chunk-by-chunk with `Ctrl+J Ctrl+J` in `DICTATE_PARAGRAPH_APPS`, or joined
+with blank lines elsewhere) or `buffer-clear` discards them (`buffer-restore`
+recovers the last pasted or cleared buffer). The listener re-reads the config
+file when it changes, so no restart is needed.
 A `layer` key switches to `DICTATE_HOTKEYS_LAYER2` while held and shows those
 bindings as a grid beside the dictation panel (F13-F18 as a 2x3 macro pad).
 

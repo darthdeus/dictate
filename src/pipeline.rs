@@ -393,6 +393,8 @@ fn show(ctx: &Ctx, title: &str, body: &str, timeout_ms: u64) -> bool {
         phase,
         label,
         text,
+        buffering: phase == crate::overlay::Phase::Recording
+            && crate::buffer::is_buffering(&ctx.paths.rundir),
         tentative: String::new(),
         stats: String::new(),
         raw: String::new(),
@@ -437,6 +439,10 @@ pub(crate) fn renderer_binary() -> String {
         }
     }
     "dictate-overlay".into()
+}
+
+pub(crate) fn spawn_renderer_if_needed(ctx: &Ctx) {
+    let _ = spawn_renderer(ctx);
 }
 
 /// False when the renderer could not be launched.
@@ -520,11 +526,16 @@ pub fn reap_recorders() {
 /// `dictate start [llm]`. Idempotent: second call while recording is a no-op.
 /// A key press runs this with nobody reading stderr, so failures go on screen.
 pub fn cmd_start(ctx: &Ctx, llm_mode: bool) -> Result<()> {
-    start_recording(ctx, llm_mode)
+    cmd_start_with(ctx, llm_mode, false)
+}
+
+/// `dictate start [llm] [--buffer]`.
+pub fn cmd_start_with(ctx: &Ctx, llm_mode: bool, buffer: bool) -> Result<()> {
+    start_recording(ctx, llm_mode, buffer)
         .inspect_err(|e| alert(ctx, "dictate: recording did not start", &format!("{e:#}")))
 }
 
-fn start_recording(ctx: &Ctx, llm_mode: bool) -> Result<()> {
+fn start_recording(ctx: &Ctx, llm_mode: bool, buffer: bool) -> Result<()> {
     let _reload_lock = state::hold_reload_lock(&ctx.paths.rundir)?;
     let _ = std::fs::remove_file(cancelled_path(&ctx.paths));
     ctx.state.write_mode(if llm_mode { "llm" } else { "fast" })?;
@@ -533,21 +544,27 @@ fn start_recording(ctx: &Ctx, llm_mode: bool) -> Result<()> {
     // returns here even if focus moves. Never clobber an active recording.
     if state::read_live_pid(&ctx.paths.pidfile).is_none() {
         let locked_path = target::locked_target_path(&ctx.paths.rundir);
-        if ctx.c("DICTATE_LOCK_TARGET", "1") == "1" {
-            let captured = (!cfg!(test))
-                .then(X::connect)
-                .and_then(Result::ok)
-                .and_then(|x| target::capture_locked_target(&x));
-            match captured {
-                Some(ref t) => {
-                    let _ = target::save_locked_target(&ctx.paths.rundir, t);
-                }
-                None => {
-                    let _ = std::fs::remove_file(&locked_path);
-                }
-            }
-        } else {
+        if buffer {
+            let _ = crate::buffer::set_buffering(&ctx.paths.rundir);
             let _ = std::fs::remove_file(&locked_path);
+        } else {
+            crate::buffer::clear_buffering(&ctx.paths.rundir);
+            if ctx.c("DICTATE_LOCK_TARGET", "1") == "1" {
+                let captured = (!cfg!(test))
+                    .then(X::connect)
+                    .and_then(Result::ok)
+                    .and_then(|x| target::capture_locked_target(&x));
+                match captured {
+                    Some(ref t) => {
+                        let _ = target::save_locked_target(&ctx.paths.rundir, t);
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(&locked_path);
+                    }
+                }
+            } else {
+                let _ = std::fs::remove_file(&locked_path);
+            }
         }
     }
     // A running daemon owns capture and the streaming preview; it publishes
@@ -788,8 +805,103 @@ pub fn cmd_cancel(ctx: &Ctx) -> Result<()> {
     if cancelled {
         let _ = std::fs::remove_file(&ctx.paths.startfile);
         let _ = std::fs::remove_file(target::locked_target_path(&ctx.paths.rundir));
+        crate::buffer::clear_buffering(&ctx.paths.rundir);
         std::fs::write(cancelled_path(&ctx.paths), "")?;
         notify(ctx, "dictate: cancelled", "", 1200);
+    }
+    Ok(())
+}
+
+/// `dictate divert`: while recording, divert the active dictation into the
+/// multi-part staging buffer instead of pasting it on release.
+pub fn cmd_divert(ctx: &Ctx) -> Result<()> {
+    let recording = daemon::request(&ctx.paths, "status").as_deref() == Some("recording")
+        || state::read_live_pid(&ctx.paths.pidfile).is_some();
+    if !recording {
+        return Ok(());
+    }
+    crate::buffer::set_buffering(&ctx.paths.rundir)?;
+    let _ = std::fs::remove_file(target::locked_target_path(&ctx.paths.rundir));
+    let _ = daemon::request(&ctx.paths, "divert");
+    Ok(())
+}
+
+/// `dictate buffer paste`: flush all staged chunks to the focused window/pane
+/// as separate paragraphs and clear the buffer.
+pub fn cmd_buffer_paste(ctx: &Ctx) -> Result<()> {
+    let _reload_lock = state::hold_reload_lock(&ctx.paths.rundir)?;
+    // Claim a delivery ticket and wait so any just-released buffered chunk
+    // finishes appending before we take the buffer.
+    let ticket = claim_delivery_ticket(&ctx.paths.rundir);
+    if let Some(ref t) = ticket {
+        t.wait_turn(std::time::Duration::from_secs(5));
+    }
+    let chunks = crate::buffer::take_all(&ctx.state_dir(), &ctx.paths.rundir)?;
+    if chunks.is_empty() {
+        drop(ticket);
+        notify(ctx, "dictate: buffer is empty", "", 1400);
+        return Ok(());
+    }
+    crate::buffer::publish_overlay(ctx, &crate::buffer::Buffer::default());
+    crate::deliver::deliver_buffer(ctx, &chunks)?;
+    drop(ticket);
+    let n = chunks.len();
+    let unit = if n == 1 { "part" } else { "parts" };
+    notify(ctx, &format!("\u{2713} Pasted buffer \u{b7} {n} {unit}"), "", 2500);
+    Ok(())
+}
+
+/// `dictate buffer pop`: undo the last staged chunk.
+pub fn cmd_buffer_pop(ctx: &Ctx) -> Result<()> {
+    let (popped, rem) = crate::buffer::pop(&ctx.state_dir(), &ctx.paths.rundir)?;
+    crate::buffer::publish_overlay(ctx, &rem);
+    match popped {
+        Some(_) => {
+            let n = rem.len();
+            let body = if n == 0 {
+                "Buffer is now empty.".to_string()
+            } else {
+                let unit = if n == 1 { "part" } else { "parts" };
+                format!("{n} {unit} remaining")
+            };
+            notify(ctx, "\u{2713} Removed last chunk", &body, 2000);
+        }
+        None => notify(ctx, "dictate: buffer is empty", "", 1400),
+    }
+    Ok(())
+}
+
+/// `dictate buffer clear`: discard all staged chunks (backed up for `restore`).
+pub fn cmd_buffer_clear(ctx: &Ctx) -> Result<()> {
+    let cleared = crate::buffer::clear(&ctx.state_dir(), &ctx.paths.rundir)?;
+    crate::buffer::publish_overlay(ctx, &crate::buffer::Buffer::default());
+    if cleared > 0 {
+        notify(ctx, "\u{2713} Buffer cleared", "Run `dictate buffer restore` to undo.", 2200);
+    } else {
+        notify(ctx, "dictate: buffer is empty", "", 1400);
+    }
+    Ok(())
+}
+
+/// `dictate buffer show`: print staged chunks separated by blank lines.
+pub fn cmd_buffer_show(ctx: &Ctx) -> Result<()> {
+    let buf = crate::buffer::load(&ctx.state_dir());
+    if !buf.is_empty() {
+        println!("{}", buf.joined_text());
+    }
+    Ok(())
+}
+
+/// `dictate buffer restore`: restore the last pasted or cleared buffer.
+pub fn cmd_buffer_restore(ctx: &Ctx) -> Result<()> {
+    match crate::buffer::restore(&ctx.state_dir(), &ctx.paths.rundir)? {
+        Some(buf) => {
+            crate::buffer::publish_overlay(ctx, &buf);
+            let n = buf.len();
+            let unit = if n == 1 { "part" } else { "parts" };
+            notify(ctx, &format!("\u{2713} Restored buffer \u{b7} {n} {unit}"), "", 2500);
+        }
+        None => notify(ctx, "dictate: no saved buffer to restore", "", 1800),
     }
     Ok(())
 }
@@ -819,6 +931,11 @@ pub fn cmd_retarget(ctx: &Ctx) -> Result<()> {
 /// `dictate stop`: transcribe + deliver. Soft failures notify + Ok(());
 /// hard transcription failure returns Err (bash `return 1`).
 pub fn cmd_stop(ctx: &Ctx) -> Result<()> {
+    cmd_stop_with(ctx, false)
+}
+
+/// `dictate stop [--buffer]`.
+pub fn cmd_stop_with(ctx: &Ctx, buffer: bool) -> Result<()> {
     let _reload_lock = state::hold_reload_lock(&ctx.paths.rundir)?;
     let _ = std::fs::write(&ctx.paths.release_timing, "event\ttimestamp\n");
     ctx.timing_active.set(true);
@@ -829,13 +946,15 @@ pub fn cmd_stop(ctx: &Ctx) -> Result<()> {
     // The release after `cancel`: that recording is already gone.
     if std::fs::remove_file(cancelled_path(&ctx.paths)).is_ok() {
         let _ = std::fs::remove_file(target::locked_target_path(&ctx.paths.rundir));
+        crate::buffer::clear_buffering(&ctx.paths.rundir);
         return Ok(());
     }
-    // Claim our ordered delivery slot and locked target atomically before
-    // telling the daemon to stop, so a rapid-fire next `start` cannot race
-    // with either the target snapshot or paste order.
+    // Claim our ordered delivery slot, locked target, and buffering flag
+    // atomically before telling the daemon to stop, so a rapid-fire next
+    // `start` cannot race with target snapshot, buffer mode, or paste order.
     let ticket = claim_delivery_ticket(&ctx.paths.rundir);
     let locked = target::take_locked_target(&ctx.paths.rundir);
+    let buffering = buffer || crate::buffer::take_buffering(&ctx.paths.rundir);
     match daemon::request(&ctx.paths, "stop").as_deref() {
         Some(r) if r.starts_with("ok") => {
             ctx.mark("recorder_stopped");
@@ -846,12 +965,12 @@ pub fn cmd_stop(ctx: &Ctx) -> Result<()> {
                 let _ = std::fs::remove_file(&path);
                 early
             }).flatten();
-            return finish_stop(ctx, early, locked, ticket);
+            return finish_stop(ctx, early, locked, ticket, buffering);
         }
         Some(r) if r.starts_with("error") => {
             append_log(&ctx.log, &format!("dictate daemon: {r}"));
             if rescue_clip(ctx) {
-                return finish_stop(ctx, None, locked, ticket);
+                return finish_stop(ctx, None, locked, ticket, buffering);
             }
             let _ = std::fs::remove_file(&ctx.paths.startfile);
             notify(ctx, "dictate: recording failed", r.trim_start_matches("error "), 4000);
@@ -861,7 +980,7 @@ pub fn cmd_stop(ctx: &Ctx) -> Result<()> {
         // during it (and may be back), or it is the per-process one.
         _ if ctx.paths.pidfile.exists() && rescue_clip(ctx) => {
             let _ = std::fs::remove_file(&ctx.paths.pidfile);
-            return finish_stop(ctx, None, locked, ticket);
+            return finish_stop(ctx, None, locked, ticket, buffering);
         }
         _ => {}
     }
@@ -921,7 +1040,7 @@ pub fn cmd_stop(ctx: &Ctx) -> Result<()> {
         return Ok(());
     }
 
-    finish_stop(ctx, None, locked, ticket)
+    finish_stop(ctx, None, locked, ticket, buffering)
 }
 
 /// Puts what a dead or failed daemon had recorded in `Paths::wav`.
@@ -947,37 +1066,45 @@ fn missing_mic_note(ctx: &Ctx) -> Option<String> {
 }
 
 /// The rest of `stop` once `Paths::wav` holds the clip: archive, transcribe,
-/// deliver.
+/// deliver (or append to the staging buffer when `buffering` is true).
 fn finish_stop(
     ctx: &Ctx,
     early: Option<EarlyPass>,
     locked: Option<target::LockedTarget>,
     ticket: Option<DeliveryTicket>,
+    buffering: bool,
 ) -> Result<()> {
     ctx.mark("audio_prepared");
-    if let Some(pane_path) = locked.as_ref().and_then(|t| t.pane_path.as_deref()) {
-        *ctx.locked_pane_path.borrow_mut() = Some(PathBuf::from(pane_path));
+    if !buffering {
+        if let Some(pane_path) = locked.as_ref().and_then(|t| t.pane_path.as_deref()) {
+            *ctx.locked_pane_path.borrow_mut() = Some(PathBuf::from(pane_path));
+        }
+        *ctx.locked_pane.borrow_mut() = locked.as_ref().and_then(|t| t.tmux_pane.clone());
     }
-    *ctx.locked_pane.borrow_mut() = locked.as_ref().and_then(|t| t.tmux_pane.clone());
     let context_key = if ctx.c("DICTATE_CORRECT_CONTEXT", "1") == "1" {
-        let key = locked
-            .as_ref()
-            .map(target::LockedTarget::context_key)
-            .or_else(|| {
-                (!cfg!(test))
-                    .then(X::connect)
-                    .and_then(Result::ok)
-                    .and_then(|x| target::capture_locked_target(&x))
-                    .map(|t| t.context_key())
-            })
-            .unwrap_or_else(|| "default".to_string());
-        let recent = crate::correct::load_recent_context(&ctx.paths.rundir, &key, 600.0, 2);
-        *ctx.recent_context.borrow_mut() = recent;
-        Some(key)
+        if buffering {
+            *ctx.recent_context.borrow_mut() = crate::buffer::recent_texts(&ctx.state_dir(), 2);
+            None
+        } else {
+            let key = locked
+                .as_ref()
+                .map(target::LockedTarget::context_key)
+                .or_else(|| {
+                    (!cfg!(test))
+                        .then(X::connect)
+                        .and_then(Result::ok)
+                        .and_then(|x| target::capture_locked_target(&x))
+                        .map(|t| t.context_key())
+                })
+                .unwrap_or_else(|| "default".to_string());
+            let recent = crate::correct::load_recent_context(&ctx.paths.rundir, &key, 600.0, 2);
+            *ctx.recent_context.borrow_mut() = recent;
+            Some(key)
+        }
     } else {
         None
     };
-    let prefetch = (ctx.c("DICTATE_NOTYPE", "0") != "1").then(|| prefetch_delivery(ctx));
+    let prefetch = (!buffering && ctx.c("DICTATE_NOTYPE", "0") != "1").then(|| prefetch_delivery(ctx));
     let started = std::fs::read_to_string(&ctx.paths.startfile)
         .unwrap_or_else(|_| crate::history::local_iso_now());
     let started = started.trim().to_string();
@@ -1061,7 +1188,36 @@ fn finish_stop(
         Ok(TextOutcome::Ready { raw, text }) => (raw, text),
     };
 
-    if ctx.c("DICTATE_NOTYPE", "0") == "1" {
+    if buffering {
+        if let Some(ref t) = ticket {
+            t.wait_turn(std::time::Duration::from_secs(5));
+        }
+        let history_id = entry
+            .as_ref()
+            .and_then(|e| e.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let buf = crate::buffer::append(
+            &ctx.state_dir(),
+            &ctx.paths.rundir,
+            crate::buffer::Chunk {
+                text: text.clone(),
+                raw: raw.clone(),
+                history_id,
+                audio_aligned,
+                ts: now_unix(),
+            },
+        )?;
+        drop(ticket);
+        ctx.mark("delivery_returned");
+        if let Some(e) = &entry {
+            ctx.history.set_status(e, "buffered");
+        }
+        crate::buffer::publish_overlay(ctx, &buf);
+        let n = buf.len();
+        let unit = if n == 1 { "part" } else { "parts" };
+        notify_done(ctx, &format!("Buffered \u{b7} {n} {unit}"), &raw, &text, entry.as_deref(), dur);
+    } else if ctx.c("DICTATE_NOTYPE", "0") == "1" {
         drop(ticket);
         ctx.clipboard().set(&text)?;
         if let Some(e) = &entry {
@@ -1272,6 +1428,7 @@ fn notify_done(ctx: &Ctx, label: &str, raw: &str, text: &str, entry: Option<&Pat
         phase: crate::overlay::Phase::Success,
         label: label.into(),
         text: text.into(),
+        buffering: false,
         tentative: String::new(),
         engine: ctx.final_label(),
         stats,

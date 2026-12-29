@@ -14,7 +14,12 @@ DICTATE_STYLE = false
 DICTATE_LLM = false
 
 # `dictate hotkey` bindings, key=action (keys f13-f24 or X keycodes). Re-read
-# when this file changes. Actions: talk, talk-sentence, cancel, retry, learn,
-# window-prev, window-next, pane-prev, pane-next, key:<xdotool chord>.
-# DICTATE_HOTKEYS = "f19=talk f17=talk f15=talk-sentence f16=cancel f13=retry f20=window-prev f21=window-next f22=pane-next"
-# DICTATE_HOTKEYS_LAYER2 = "f14=learn f18=retry"
+# when this file changes. Actions: talk, talk-sentence, talk-buffer,
+# buffer-paste, buffer-pop, buffer-clear, buffer-restore, buffer-divert,
+# cancel, retry, learn, retarget, window-prev, window-next, pane-prev,
+# pane-next, layer, edit, key:<xdotool chord>.
+# DICTATE_HOTKEYS = "f19=talk f17=talk-buffer f15=buffer-paste f14=buffer-pop f16=cancel f13=layer f20=window-prev f21=window-next f22=pane-next"
+# DICTATE_HOTKEYS_LAYER2 = "f14=learn f16=buffer-clear f18=retry"
+# DICTATE_HOTKEYS_TALKING = "f18=edit f14=retarget f15=buffer-divert"
+# Optional action on a quick double-tap of a plain `talk` key (e.g. Caps Lock):
+# DICTATE_DOUBLE_TAP = "key:Return"

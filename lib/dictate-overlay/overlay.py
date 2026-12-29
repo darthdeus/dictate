@@ -112,6 +112,7 @@ DIFF_SIZE = 15
 ROW_H = 34
 DIM = (0.48, 0.54, 0.62)
 BRIGHT = (0.89, 0.92, 0.96)
+AMBER = (0.96, 0.72, 0.28)
 # A row's optional fourth field colours its value (the mic level).
 ROW_COLORS = {"ok": (0.40, 0.88, 0.73), "warn": (1.0, 0.75, 0.30), "bad": (1.0, 0.42, 0.42)}
 
@@ -241,6 +242,7 @@ class Overlay(Gtk.Window):
         self.connect("button-press-event", self.dismiss)
         self.idle_exit_secs = _parse_idle_exit()
         self.grid = None
+        self.buffer_dock = None
         self.timer_id = None
         self.timer_ms = None
         self._in_timer = False
@@ -269,6 +271,9 @@ class Overlay(Gtk.Window):
         if self.grid is not None and self.grid.path.name in names:
             self.grid.tick()
             triggered = True
+        if self.buffer_dock is not None and self.buffer_dock.path.name in names:
+            self.buffer_dock.tick()
+            triggered = True
         if self.path.name in names:
             keep = self.tick()
             triggered = True
@@ -295,6 +300,9 @@ class Overlay(Gtk.Window):
         if self.grid is not None and self.grid.get_visible():
             # LayerGrid is static; Gio.FileMonitor wakes immediately on change.
             return 500
+        if self.buffer_dock is not None and self.buffer_dock.get_visible():
+            # BufferDock is static; Gio.FileMonitor wakes immediately on change.
+            return 500
         if self._monitor is not None:
             if self.idle_exit_secs > 0:
                 return int(max(250, min(1000, self.idle_exit_secs * 250)))
@@ -315,6 +323,8 @@ class Overlay(Gtk.Window):
     def _initial_tick(self):
         if self.grid is not None:
             self.grid.tick()
+        if self.buffer_dock is not None:
+            self.buffer_dock.tick()
         if self.tick():
             self._sync_timer()
         return False
@@ -324,6 +334,8 @@ class Overlay(Gtk.Window):
         try:
             if self.grid is not None:
                 self.grid.tick()
+            if self.buffer_dock is not None:
+                self.buffer_dock.tick()
             keep = self.tick()
         finally:
             self._in_timer = False
@@ -362,6 +374,8 @@ class Overlay(Gtk.Window):
     def dismiss(self, *_):
         self.hide()
         self.last_seen = time.monotonic()
+        if self.buffer_dock is not None and self.buffer_dock.get_visible():
+            self.buffer_dock.reposition()
         self._sync_timer()
         return True
 
@@ -385,6 +399,8 @@ class Overlay(Gtk.Window):
         if self.get_visible():
             self.position()
             self.fit_text(reset=True)
+        if self.buffer_dock is not None and self.buffer_dock.get_visible():
+            self.buffer_dock.reposition()
         return False
 
     def _apply_geometry(self):
@@ -546,6 +562,8 @@ class Overlay(Gtk.Window):
                         self.fit_text(reset=True)
                     else:
                         self.fit_text()
+                    if self.buffer_dock is not None and self.buffer_dock.get_visible():
+                        self.buffer_dock.reposition()
         except (OSError, ValueError, KeyError):
             pass
         if self.get_visible():
@@ -553,6 +571,8 @@ class Overlay(Gtk.Window):
             if remaining <= 0:
                 self.hide()
                 self.last_seen = now
+                if self.buffer_dock is not None and self.buffer_dock.get_visible():
+                    self.buffer_dock.reposition()
             else:
                 phase = self.state.get("phase", "recording")
                 if phase in ("recording", "processing"):
@@ -661,7 +681,8 @@ class Overlay(Gtk.Window):
     def draw(self, _, cr):
         now = time.monotonic()
         phase = self.state.get("phase", "recording")
-        accent = {"recording": (0.40, 0.88, 0.73), "processing": (0.65, 0.64, 1.0),
+        accent = {"recording": AMBER if self.state.get("buffering") else (0.40, 0.88, 0.73),
+                  "processing": (0.65, 0.64, 1.0),
                   "success": (0.40, 0.88, 0.73), "captured": (0.40, 0.88, 0.73),
                   "error": (1.0, 0.63, 0.46)}[phase]
         if compact(self.state):
@@ -701,7 +722,8 @@ class Overlay(Gtk.Window):
         cr.set_source_rgb(0.14, 0.17, 0.21)
         cr.rectangle(32, self.h-57, self.w-64, 1)
         cr.fill()
-        hint = {"recording": "Release Caps Lock to transcribe", "processing": "Finishing your dictation",
+        hint = {"recording": "Release to add to buffer" if self.state.get("buffering") else "Release Caps Lock to transcribe",
+                "processing": "Finishing your dictation",
                 "success": "Ready", "error": "Check dictation status"}[phase]
         # Which implementation and models are working: Rust messages name
         # them; the Bash script sends none.
@@ -806,8 +828,12 @@ class LayerGrid(Gtk.Window):
                 self._applied_pos = pos
                 self.move(pos[0], pos[1])
             self.show_all()
+            if self.overlay.buffer_dock is not None and self.overlay.buffer_dock.get_visible():
+                self.overlay.buffer_dock.reposition()
         elif not active and self.get_visible():
             self.hide()
+            if self.overlay.buffer_dock is not None and self.overlay.buffer_dock.get_visible():
+                self.overlay.buffer_dock.reposition()
         if self.get_visible():
             # Keeps the renderer from quitting idle while the grid is up.
             self.overlay.last_seen = time.monotonic()
@@ -853,7 +879,201 @@ class LayerGrid(Gtk.Window):
         return False
 
 
+class BufferDock(Gtk.Window):
+    """Persistent click-through HUD for staged multi-part dictation chunks.
+    Driven by `buffer.json` beside `state.json`:
+    `{active, count, text, chunks, hint, ts}`. Stays visible at the top-right
+    of the active monitor whenever chunks are buffered, shifting neatly below
+    any visible compact result card or LayerGrid so windows never overlap."""
+
+    BODY_SIZE = 16
+    HEAD_H = 50
+    FOOT_H = 34
+
+    def __init__(self, overlay, path):
+        super().__init__(type=Gtk.WindowType.POPUP)
+        popup(self)
+        self.set_title("Dictation buffer")
+        self.overlay = overlay
+        self.path = Path(path)
+        self.stamp = None
+        self.state = {}
+        self.w = COMPACT_W
+        self.h = 128
+        self.x = 0
+        self.y = 0
+        self.set_default_size(self.w, self.h)
+        self._applied = None
+        self._applied_shape = None
+        self.area = Gtk.DrawingArea()
+        self.area.connect("draw", self.draw)
+        self.add(self.area)
+        self.connect("realize", self.realized)
+        overlay.buffer_dock = self
+        self._monitor = None
+        if self.path.parent != overlay.path.parent:
+            self._attach_monitor()
+        GLib.idle_add(self._initial_tick)
+
+    def _attach_monitor(self):
+        try:
+            gfile = Gio.File.new_for_path(str(self.path.parent))
+            flags = getattr(Gio.FileMonitorFlags, "WATCH_MOVES", Gio.FileMonitorFlags.NONE)
+            monitor = gfile.monitor_directory(flags, None)
+            monitor.set_rate_limit(10)
+            monitor.connect("changed", self._on_dir_changed)
+            self._monitor = monitor
+        except (OSError, GLib.Error):
+            self._monitor = None
+
+    def _on_dir_changed(self, _monitor, file, other_file, _event_type):
+        names = {f.get_basename() for f in (file, other_file) if f is not None}
+        if self.path.name in names:
+            self.tick()
+            self.overlay._sync_timer()
+
+    def _initial_tick(self):
+        self.tick()
+        self.overlay._sync_timer()
+        return False
+
+    def realized(self, _):
+        self.input_shape_combine_region(cairo.Region())
+        self.get_window().set_pass_through(True)
+        self.reshape()
+
+    def reshape(self):
+        if not self.get_realized():
+            return
+        size = (self.w, self.h)
+        if size == self._applied_shape:
+            return
+        self._applied_shape = size
+        self.get_window().shape_combine_region(silhouette(self.w, self.h, 18), 0, 0)
+
+    def _measure_body(self, text, width):
+        layout = self.area.create_pango_layout(text)
+        font = Pango.FontDescription()
+        font.set_family(os.getenv("DICTATE_OSD_FONT", "DejaVu Sans"))
+        font.set_absolute_size(self.BODY_SIZE * Pango.SCALE)
+        layout.set_font_description(font)
+        layout.set_width((width - 48) * Pango.SCALE)
+        layout.set_wrap(Pango.WrapMode.WORD_CHAR)
+        return layout.get_pixel_size()[1]
+
+    def reposition(self):
+        rect = monitor_rect(self)
+        self.w = min(COMPACT_W, rect.width - 2 * MARGIN)
+        text = self.state.get("text", "")
+        max_h = min(440, max(140, int(rect.height * 0.45)))
+        body_h = self._measure_body(text, self.w) if text else 24
+        self.h = max(112, min(max_h, self.HEAD_H + body_h + self.FOOT_H + 18))
+        self.x = rect.x + rect.width - self.w - MARGIN
+        y = rect.y + MARGIN
+        if self.overlay.get_visible() and compact(self.overlay.state):
+            ox, oy, ow, oh = self.overlay.x, self.overlay.y, self.overlay.w, self.overlay.h
+            if ox < self.x + self.w and ox + ow > self.x:
+                y = max(y, oy + oh + 12)
+        if self.overlay.grid is not None and self.overlay.grid.get_visible():
+            gpos = self.overlay.grid._applied_pos
+            if gpos is not None:
+                gx, gy = gpos
+                gw, gh = self.overlay.grid.w, self.overlay.grid.h
+                if gx < self.x + self.w and gx + gw > self.x:
+                    y = max(y, gy + gh + 12)
+        self.y = max(rect.y + MARGIN, min(y, rect.y + rect.height - MARGIN - self.h))
+        geometry = (int(self.x), int(self.y), int(self.w), int(self.h))
+        if geometry != self._applied:
+            self._applied = geometry
+            gx, gy, gw, gh = geometry
+            self.resize(gw, gh)
+            window = self.get_window()
+            if window is None:
+                self.move(gx, gy)
+            else:
+                window.move_resize(gx, gy, gw, gh)
+            self.reshape()
+
+    def tick(self):
+        changed = False
+        try:
+            st = self.path.stat()
+            stamp = (st.st_mtime_ns, st.st_ino, st.st_size)
+            if stamp != self.stamp:
+                self.stamp = stamp
+                self.state = json.loads(self.path.read_text())
+                changed = True
+        except (OSError, ValueError):
+            if self.state:
+                self.state = {}
+                changed = True
+        active = bool(self.state.get("active")) and bool(self.state.get("text"))
+        if active:
+            if not self.get_visible():
+                self.reposition()
+                self.show_all()
+            elif changed:
+                self.reposition()
+                self.area.queue_draw()
+            self.overlay.last_seen = time.monotonic()
+        elif self.get_visible():
+            self.hide()
+        return True
+
+    def _draw_text(self, cr, text, x, y, size, color, width, bold=False, height=None, ellipsize=Pango.EllipsizeMode.END):
+        layout = PangoCairo.create_layout(cr)
+        font = Pango.FontDescription()
+        font.set_family(os.getenv("DICTATE_OSD_FONT", "DejaVu Sans"))
+        font.set_absolute_size(size * Pango.SCALE)
+        font.set_weight(Pango.Weight.BOLD if bold else Pango.Weight.NORMAL)
+        layout.set_font_description(font)
+        layout.set_text(text, -1)
+        layout.set_width(width * Pango.SCALE)
+        layout.set_wrap(Pango.WrapMode.WORD_CHAR)
+        layout.set_height(height * Pango.SCALE if height else -1)
+        layout.set_ellipsize(ellipsize)
+        cr.set_source_rgb(*color)
+        cr.move_to(x, y)
+        PangoCairo.show_layout(cr, layout)
+
+    def draw(self, _, cr):
+        cr.set_source_rgb(0.055, 0.067, 0.09)
+        cr.paint()
+        rounded(cr, 1, 1, self.w - 2, self.h - 2, 17)
+        cr.set_source_rgb(0.36, 0.28, 0.14)
+        cr.set_line_width(1.5)
+        cr.stroke()
+        cr.set_source_rgb(*AMBER)
+        cr.arc(29, 28, 5, 0, math.tau)
+        cr.fill()
+        count = int(self.state.get("count", 0))
+        unit = "PART" if count == 1 else "PARTS"
+        header = f"BUFFER  \u00b7  {count} {unit}"
+        self._draw_text(cr, header, 44, 17, 14, AMBER, self.w - 68, bold=True)
+        body = self.state.get("text", "")
+        body_h = max(24, self.h - self.HEAD_H - self.FOOT_H - 10)
+        self._draw_text(
+            cr,
+            body,
+            24,
+            self.HEAD_H,
+            self.BODY_SIZE,
+            BRIGHT,
+            self.w - 48,
+            height=body_h,
+            ellipsize=Pango.EllipsizeMode.START,
+        )
+        cr.set_source_rgb(0.14, 0.17, 0.21)
+        cr.rectangle(24, self.h - self.FOOT_H, self.w - 48, 1)
+        cr.fill()
+        hint = self.state.get("hint", "")
+        if hint:
+            self._draw_text(cr, hint, 24, self.h - self.FOOT_H + 9, 13, DIM, self.w - 48)
+        return False
+
+
 if __name__ == "__main__":
     overlay = Overlay(sys.argv[1])
     grid = LayerGrid(overlay, Path(sys.argv[1]).with_name("layer.json"))
+    dock = BufferDock(overlay, Path(sys.argv[1]).with_name("buffer.json"))
     Gtk.main()

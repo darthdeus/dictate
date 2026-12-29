@@ -293,6 +293,70 @@ pub fn deliver(ctx: &Ctx, text: &str) {
     let _ = deliver_with(ctx, text, None, false);
 }
 
+/// Flushes staged buffer chunks to the currently focused window or tmux pane
+/// as separate paragraphs.
+///
+/// In `DICTATE_PARAGRAPH_APPS` (`claude|codex|agy`) running inside tmux, each
+/// chunk is pasted synchronously via `tmux_paste_to_pane` separated by
+/// `Ctrl+J Ctrl+J` so Claude Code never collapses multi-line paste into a
+/// `[Pasted text]` placeholder and `dictate learn` records provenance per
+/// chunk. Elsewhere, chunks are joined with `\n\n` and delivered in one paste.
+pub(crate) fn deliver_buffer(ctx: &Ctx, chunks: &[crate::buffer::Chunk]) -> Result<()> {
+    let non_empty: Vec<&crate::buffer::Chunk> = chunks
+        .iter()
+        .filter(|c| !c.text.trim().is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return Ok(());
+    }
+    let joined = non_empty
+        .iter()
+        .map(|c| c.text.trim())
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if ctx.c("DICTATE_NOTYPE", "0") == "1" {
+        ctx.clipboard().set(&joined)?;
+        return Ok(());
+    }
+    let x = (!cfg!(test)).then(X::connect).and_then(Result::ok);
+    let window_pid = x
+        .as_ref()
+        .and_then(X::active_window_pid)
+        .or_else(|| (!cfg!(test)).then(|| ctx.xdotool().active_window_pid()).flatten());
+    let tmux_pane_cmd = window_pid.and_then(target::active_tmux_pane_and_command);
+    let paragraph_apps = ctx.c("DICTATE_PARAGRAPH_APPS", "claude|codex|agy");
+    let is_para_app = tmux_pane_cmd.as_ref().is_some_and(|(_, cmd)| {
+        target::plan(Some(cmd.as_str()), Join::Paragraph, &paragraph_apps) == Ending::Paragraph
+    });
+    if is_para_app {
+        if let Some((pane, _)) = tmux_pane_cmd {
+            let dest = window_pid.and_then(target::draft_target);
+            let trailing = ctx.c("DICTATE_JOIN", "smart") != "off";
+            for (i, chunk) in non_empty.iter().enumerate() {
+                let send_para = i + 1 < non_empty.len() || trailing;
+                target::tmux_paste_to_pane(&pane, chunk.text.trim(), send_para)?;
+                if !chunk.history_id.is_empty() {
+                    let entry = ctx.history.dir.join(&chunk.history_id);
+                    if entry.is_dir() {
+                        record_learning_delivery(
+                            ctx,
+                            &entry,
+                            chunk.text.trim(),
+                            dest.clone(),
+                            if send_para { Ending::Paragraph } else { Ending::None },
+                            x.as_ref(),
+                            chunk.audio_aligned,
+                        );
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+    let _ = deliver_with(ctx, &joined, None, false);
+    Ok(())
+}
+
 /// `deliver` with the work `prefetch_delivery` started (`None`: do it now).
 pub(crate) fn deliver_with(
     ctx: &Ctx,

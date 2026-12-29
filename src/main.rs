@@ -20,12 +20,18 @@ enum Command {
     Start {
         /// `llm` runs the optional cleanup pass after transcription
         mode: Option<String>,
+        /// Stage this dictation in the multi-part buffer instead of pasting immediately
+        #[arg(long)]
+        buffer: bool,
     },
     /// Stop, transcribe, deliver to focused window
     Stop {
         /// End the sentence after the text (". "), not the paragraph
         #[arg(long)]
         sentence: bool,
+        /// Append to the multi-part buffer instead of pasting immediately
+        #[arg(long)]
+        buffer: bool,
     },
     /// Start if idle, stop if recording
     Toggle,
@@ -38,6 +44,13 @@ enum Command {
     Cancel,
     /// Re-lock the active dictation's paste target to the currently focused window/pane
     Retarget,
+    /// Divert the active recording into the multi-part buffer instead of pasting on release
+    Divert,
+    /// Manage the multi-part dictation staging buffer
+    Buffer {
+        #[command(subcommand)]
+        action: BufferAction,
+    },
     /// Visual-only overlay walkthrough (no mic/transcribe)
     Demo,
     /// Summarize preview or release-to-paste performance
@@ -165,6 +178,20 @@ enum Command {
     },
 }
 
+#[derive(Subcommand, Debug)]
+enum BufferAction {
+    /// Paste all staged chunks into the focused window as separate paragraphs and clear
+    Paste,
+    /// Remove only the last staged chunk
+    Pop,
+    /// Clear all staged chunks (saved for `buffer restore`)
+    Clear,
+    /// Print the staged buffer to stdout
+    Show,
+    /// Restore the last pasted or cleared buffer
+    Restore,
+}
+
 fn ctx() -> anyhow::Result<pipeline::Ctx> {
     pipeline::Ctx::from_env()
 }
@@ -211,16 +238,16 @@ fn main() -> anyhow::Result<()> {
         Command::PasteBench { runs, work_ms, gap_ms, text } => {
             return pipeline::cmd_paste_bench(&ctx()?, &text, runs, work_ms, gap_ms);
         }
-        Command::Start { mode } => {
+        Command::Start { mode, buffer } => {
             let c = talk_ctx()?;
-            pipeline::cmd_start(&c, mode.as_deref() == Some("llm"))?;
+            pipeline::cmd_start_with(&c, mode.as_deref() == Some("llm"), buffer)?;
         }
-        Command::Stop { sentence } => {
+        Command::Stop { sentence, buffer } => {
             let c = talk_ctx()?;
             if sentence {
                 c.join.set(dictate_lib::target::Join::Sentence);
             }
-            let res = pipeline::cmd_stop(&c);
+            let res = pipeline::cmd_stop_with(&c, buffer);
             pipeline::log_release_summary(&c);
             res?;
         }
@@ -239,6 +266,19 @@ fn main() -> anyhow::Result<()> {
         }
         Command::Retarget => {
             pipeline::cmd_retarget(&ctx()?)?;
+        }
+        Command::Divert => {
+            pipeline::cmd_divert(&ctx()?)?;
+        }
+        Command::Buffer { action } => {
+            let c = ctx()?;
+            match action {
+                BufferAction::Paste => pipeline::cmd_buffer_paste(&c)?,
+                BufferAction::Pop => pipeline::cmd_buffer_pop(&c)?,
+                BufferAction::Clear => pipeline::cmd_buffer_clear(&c)?,
+                BufferAction::Show => pipeline::cmd_buffer_show(&c)?,
+                BufferAction::Restore => pipeline::cmd_buffer_restore(&c)?,
+            }
         }
         Command::Toggle => {
             pipeline::cmd_toggle(&ctx()?)?;
